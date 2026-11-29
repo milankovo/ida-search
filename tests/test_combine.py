@@ -6,7 +6,7 @@ callable, so the tests hand it a dictionary describing an imaginary layout.
 
 from __future__ import annotations
 
-from combine import (
+from idasearch.combine import (
     MAX_SETS,
     CombinedGroup,
     CombineOp,
@@ -17,7 +17,7 @@ from combine import (
     combine,
     group_hits,
 )
-from model import SearchBackend, SearchHit, SearchMeaning
+from idasearch.model import SearchBackend, SearchHit, SearchMeaning
 
 
 FUNC_A = GroupKey(GroupKind.FUNCTION, 0x401000, "alpha")

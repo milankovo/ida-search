@@ -28,9 +28,9 @@ import logging
 import re
 from enum import IntFlag, auto
 
-from ir import SearchTerm, NumberTerm, TextTerm, BytesTerm, FloatTerm, RangeTerm
-from model import SearchCandidate, SearchMeaning
-from temporal import (
+from .ir import SearchTerm, NumberTerm, TextTerm, BytesTerm, FloatTerm, RangeTerm
+from .model import SearchCandidate, SearchMeaning
+from .temporal import (
     FORMAT_NAMES,
     TIMESTAMP_FORMATS,
     TemporalFormatError,

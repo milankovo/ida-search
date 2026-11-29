@@ -4,16 +4,16 @@ import ipaddress
 
 import pytest
 
-from frontend import (
+from idasearch.frontend import (
     IPv4Spec,
     IPv6Spec,
     MacSpec,
     MagicSpec,
     PatternCategory,
 )
-from ir import BytesTerm, TextTerm
-from model import SearchCandidate
-from parse import PatternLocator
+from idasearch.ir import BytesTerm, TextTerm
+from idasearch.model import SearchCandidate
+from idasearch.parse import PatternLocator
 
 
 def only_candidate(candidates: list[SearchCandidate]) -> SearchCandidate:

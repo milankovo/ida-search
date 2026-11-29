@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import pytest
 
-from ir import (
+from idasearch.ir import (
     SearchTerm,
     NumberTerm,
     TextTerm,

@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from ir import SearchTerm
-from model import SearchCandidate, SearchMeaning
+from idasearch.ir import SearchTerm
+from idasearch.model import SearchCandidate, SearchMeaning
 
 
 def only_term(candidates: list[SearchCandidate]) -> SearchTerm:

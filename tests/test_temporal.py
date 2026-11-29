@@ -5,8 +5,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-import temporal
-from frontend import (
+from idasearch import temporal
+from idasearch.frontend import (
     AliasToType,
     _TIMESTAMP_SPECS,
     DosDateSpec,
@@ -19,8 +19,8 @@ from frontend import (
     UnixMillisecondsSpec,
     WebKitTimeSpec,
 )
-from ir import FloatRangeTerm, FloatTerm, NumberTerm, RangeTerm
-from parse import PatternLocator
+from idasearch.ir import FloatRangeTerm, FloatTerm, NumberTerm, RangeTerm
+from idasearch.parse import PatternLocator
 
 
 PRAGUE = ZoneInfo("Europe/Prague")

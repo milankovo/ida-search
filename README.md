@@ -4,7 +4,7 @@ An IDA Pro 9.x plugin that brings [010 Editor](https://www.sweetscape.com/010edi
 
 ## Installation
 
-Place this directory under your IDA plugins folder (for example `~/.idapro/plugins/ida-search/`). The `ida-plugin.json` manifest tells IDA to load `plugin.py` on startup.
+Place this directory under your IDA plugins folder (for example `~/.idapro/plugins/ida-search/`). The `ida-plugin.json` manifest tells IDA to load `ida_search.py` on startup.
 
 Alternatively, install via [HCLI](https://hcli.docs.hex-rays.com/):
 
@@ -384,7 +384,7 @@ Equivalent byte patterns are deduplicated by `(data, mask, strict_mask)`.
 Their meanings are merged in deterministic first-seen order, so one result can
 report multiple valid interpretations.
 
-Backends are described once, in the `BACKENDS` registry in `backend.py`. Each
+Backends are described once, in the `BACKENDS` registry in `idasearch/backend.py`. Each
 `BackendSpec` records what the backend accepts, whether it needs Hex-Rays, how
 its results are presented, and the function that runs it. The advanced search
 form, the selection bitmask, and the dispatch loop are all derived from that
@@ -398,27 +398,33 @@ float found in the database matches what the user typed.
 
 | Module | Role |
 |---|---|
-| `model.py` | Shared immutable metadata: `SearchMeaning`, `SearchCandidate`, `SearchBackend`, `SearchHit`, `TermSet` |
-| `ir.py` | Intermediate representation: `NumberTerm`, `TextTerm`, `BytesTerm`, `FloatTerm`, `RangeTerm` |
-| `frontend.py` | Parsers that convert user input into typed candidates (`TypeSpec` subclasses) |
-| `temporal.py` | ISO parsing, timezone interpretations, and timestamp conversions |
-| `range_patterns.py` | Compact integer and IEEE-754 interval masks |
-| `transforms.py` | Transform registry and Base64/URL/hex byte transformations |
-| `backend.py` | The `BACKENDS` registry, byte-pattern emission, and IDA search execution |
-| `hexrays_compat.py` | Every read of a private Hex-Rays SWIG attribute, in one place |
-| `parse.py` | Orchestration layer (`PatternLocator`) and public API re-exports |
-| `combine.py` | Recorded result sets (`ResultRegistry`) and the grouping and set operations behind Alt-Shift-C |
-| `plugin.py` | IDA plugin integration: actions, choosers, keybindings |
-| `ask_form.py` | IDA Form UI with live preview and backend checkboxes |
+Everything except the entry point lives in the `idasearch` package. IDA puts
+every plugin directory on one flat `sys.path`, and names this ordinary are only
+safe inside a package.
 
-`plugin.py` returns `PLUGIN_KEEP` and deliberately does not set `PLUGIN_FIX`,
+| Module | Role |
+|---|---|
+| `idasearch/model.py` | Shared immutable metadata: `SearchMeaning`, `SearchCandidate`, `SearchBackend`, `SearchHit`, `TermSet` |
+| `idasearch/ir.py` | Intermediate representation: `NumberTerm`, `TextTerm`, `BytesTerm`, `FloatTerm`, `RangeTerm` |
+| `idasearch/frontend.py` | Parsers that convert user input into typed candidates (`TypeSpec` subclasses) |
+| `idasearch/temporal.py` | ISO parsing, timezone interpretations, and timestamp conversions |
+| `idasearch/range_patterns.py` | Compact integer and IEEE-754 interval masks |
+| `idasearch/transforms.py` | Transform registry and Base64/URL/hex byte transformations |
+| `idasearch/backend.py` | The `BACKENDS` registry, byte-pattern emission, and IDA search execution |
+| `idasearch/hexrays_compat.py` | Every read of a private Hex-Rays SWIG attribute, in one place |
+| `idasearch/parse.py` | Orchestration layer (`PatternLocator`) and public API re-exports |
+| `idasearch/combine.py` | Recorded result sets (`ResultRegistry`) and the grouping and set operations behind Alt-Shift-C |
+| `ida_search.py` | IDA plugin integration: actions, choosers, keybindings |
+| `idasearch/ask_form.py` | IDA Form UI with live preview and backend checkboxes |
+
+`ida_search.py` returns `PLUGIN_KEEP` and deliberately does not set `PLUGIN_FIX`,
 so the plugin is loaded and unloaded together with the database. Recorded
 search results therefore cannot outlive the IDB they came from, and nothing
 has to tag them with the database they belong to.
 
 ### Adding a new input type
 
-1. Subclass `TypeSpec` in `frontend.py`.
+1. Subclass `TypeSpec` in `idasearch/frontend.py`.
 2. Set `name`, `aliases`, `description`, `category`, `rank`.
 3. Implement `parse(value: str) -> list[SearchCandidate]`, pairing each IR
    term with a precise `SearchMeaning`.
@@ -426,7 +432,7 @@ has to tag them with the database they belong to.
 
 ### Adding a new search backend
 
-1. Write `search_my_thing(query, scope, options)` in `backend.py`, yielding
+1. Write `search_my_thing(query, scope, options)` in `idasearch/backend.py`, yielding
    `SearchHit` objects. Import `idaapi` inside the function, not at module
    level, so the module stays importable outside IDA.
 2. Append a `BackendSpec` to `BACKENDS` naming the IR term types it accepts,

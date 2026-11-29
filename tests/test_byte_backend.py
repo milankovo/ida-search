@@ -11,16 +11,16 @@ import struct
 
 import pytest
 
-from ir import (
+from idasearch.ir import (
     NumberTerm,
     TextTerm,
     BytesTerm,
     FloatTerm,
     RangeTerm,
 )
-from model import SearchMeaning
-from backend import Endian, Pattern, ByteSearchBackend
-from parse import PatternLocator, _merge_patterns
+from idasearch.model import SearchMeaning
+from idasearch.backend import Endian, Pattern, ByteSearchBackend
+from idasearch.parse import PatternLocator, _merge_patterns
 
 from helpers import candidate_for
 

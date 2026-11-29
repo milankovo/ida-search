@@ -43,8 +43,8 @@ from enum import Enum
 
 from contextlib import contextmanager
 
-import hexrays_compat
-from ir import (
+from . import hexrays_compat
+from .ir import (
     SearchTerm,
     NumberTerm,
     TextTerm,
@@ -53,14 +53,14 @@ from ir import (
     RangeTerm,
     FloatRangeTerm,
 )
-from model import (
+from .model import (
     SearchBackend,
     SearchCandidate,
     SearchHit,
     SearchMeaning,
     TermSet,
 )
-from range_patterns import float_range_patterns, integer_range_patterns
+from .range_patterns import float_range_patterns, integer_range_patterns
 
 
 logger = logging.getLogger("ida-search")

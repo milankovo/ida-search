@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import pytest
 
-import parse
-from backend import (
+from idasearch import parse
+from idasearch.backend import (
     BACKENDS,
     BYTE_POLL_STRIDE,
     BackendOptions,
@@ -22,8 +22,8 @@ from backend import (
     search_byte_patterns,
     search_insn_operands,
 )
-from ir import RangeTerm
-from model import SearchBackend, SearchCandidate, SearchMeaning
+from idasearch.ir import RangeTerm
+from idasearch.model import SearchBackend, SearchCandidate, SearchMeaning
 
 
 BYTES_SPEC, INSN_SPEC, MICROCODE_SPEC, CTREE_SPEC, PSEUDOCODE_SPEC = BACKENDS

@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from urllib.parse import quote_from_bytes
 
-from backend import Pattern
+from .backend import Pattern
 
 
 class TransformSpec:

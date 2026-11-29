@@ -1,6 +1,6 @@
 """Tests for the plugin's UI layer: choosers, action handlers, and the form.
 
-Everything here used to be unreachable from pytest because ``plugin`` and
+Everything here used to be unreachable from pytest because ``ida_search`` and
 ``ask_form`` import ``idaapi`` at module scope.  With the fake in place the
 dispatch path can be driven end to end: a hotkey handler runs a real search
 over a scripted byte image and the resulting chooser rows are inspected.
@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import pytest
 
-import ask_form
-import parse
-import plugin
-from backend import BACKENDS, ResultView
-from combine import CombineOp, GroupKey, GroupKind, ResultRegistry
-from model import SearchBackend, SearchHit, SearchMeaning
+import ida_search
+from idasearch import ask_form
+from idasearch import parse
+from idasearch.backend import BACKENDS, ResultView
+from idasearch.combine import CombineOp, GroupKey, GroupKind, ResultRegistry
+from idasearch.model import SearchBackend, SearchHit, SearchMeaning
 
 import fake_ida
 from fake_ida import FakeLine
@@ -44,46 +44,46 @@ def context(**kwargs):
 
 class TestColumns:
     def test_every_result_view_has_a_layout(self):
-        assert all(plugin.columns_for(view) for view in ResultView)
+        assert all(ida_search.columns_for(view) for view in ResultView)
 
     def test_every_backend_result_view_has_a_layout(self):
-        assert all(plugin.columns_for(spec.result_view) for spec in BACKENDS)
+        assert all(ida_search.columns_for(spec.result_view) for spec in BACKENDS)
 
     def test_the_address_view_starts_with_the_address(self, ida):
-        (first, *_) = plugin.columns_for(ResultView.ADDRESS)
+        (first, *_) = ida_search.columns_for(ResultView.ADDRESS)
         assert first.title == "Address"
         assert first.value(hit(ea=0x401234)) == "0x401234"
 
     def test_the_pseudocode_view_shows_a_line_number(self, ida):
-        titles = [column.title for column in plugin.columns_for(ResultView.PSEUDOCODE)]
+        titles = [column.title for column in ida_search.columns_for(ResultView.PSEUDOCODE)]
         assert "Line" in titles
 
     def test_the_detail_view_shows_the_detail(self, ida):
-        columns = plugin.columns_for(ResultView.DETAIL)
+        columns = ida_search.columns_for(ResultView.DETAIL)
         detail_column = next(c for c in columns if c.title == "Detail")
         assert detail_column.value(hit(detail="num 0x1234")) == "num 0x1234"
 
     def test_a_missing_detail_renders_as_empty(self, ida):
-        columns = plugin.columns_for(ResultView.DETAIL)
+        columns = ida_search.columns_for(ResultView.DETAIL)
         detail_column = next(c for c in columns if c.title == "Detail")
         assert detail_column.value(hit()) == ""
 
     def test_the_function_column_names_the_containing_function(self, ida):
         ida.add_function(FUNC_EA, name="sub_401000")
-        columns = plugin.columns_for(ResultView.ADDRESS)
+        columns = ida_search.columns_for(ResultView.ADDRESS)
         func_column = next(c for c in columns if c.title == "Function")
         assert func_column.value(hit(ea=FUNC_EA)) == "sub_401000"
 
     def test_the_bytes_column_renders_the_database_bytes(self, ida):
         ida.image = b"\xde\xad\xbe\xef"
-        columns = plugin.columns_for(ResultView.ADDRESS)
+        columns = ida_search.columns_for(ResultView.ADDRESS)
         bytes_column = next(c for c in columns if c.title == "Bytes")
         assert bytes_column.value(hit(length=4)) == "de ad be ef"
 
 
 def item_column(view=ResultView.ADDRESS):
     title = "Instruction" if view is ResultView.CODE else "Item"
-    return next(c for c in plugin.columns_for(view) if c.title == title)
+    return next(c for c in ida_search.columns_for(view) if c.title == title)
 
 
 class TestItemColumn:
@@ -129,29 +129,29 @@ class TestItemColumn:
 
 class TestChooser:
     def test_rows_are_built_from_the_columns(self, ida):
-        chooser = plugin.hit_chooser(
-            "Results", plugin.columns_for(ResultView.ADDRESS), [hit(ea=BASE)]
+        chooser = ida_search.hit_chooser(
+            "Results", ida_search.columns_for(ResultView.ADDRESS), [hit(ea=BASE)]
         )
         chooser.OnInit()
         assert chooser.OnGetSize() == 1
         assert chooser.OnGetLine(0)[0] == hex(BASE)
 
     def test_the_row_carries_its_address_for_navigation(self, ida):
-        chooser = plugin.hit_chooser(
-            "Results", plugin.columns_for(ResultView.ADDRESS), [hit(ea=0x401234)]
+        chooser = ida_search.hit_chooser(
+            "Results", ida_search.columns_for(ResultView.ADDRESS), [hit(ea=0x401234)]
         )
         chooser.OnInit()
         assert chooser.OnGetEA(0) == 0x401234
 
     def test_a_row_has_one_cell_per_column_plus_the_address(self, ida):
-        columns = plugin.columns_for(ResultView.DETAIL)
-        chooser = plugin.hit_chooser("Results", columns, [hit()])
+        columns = ida_search.columns_for(ResultView.DETAIL)
+        chooser = ida_search.hit_chooser("Results", columns, [hit()])
         chooser.OnInit()
         assert len(chooser.OnGetLine(0)) == len(columns) + 1
 
     def test_refreshing_rebuilds_the_rows(self, ida):
-        chooser = plugin.hit_chooser(
-            "Results", plugin.columns_for(ResultView.ADDRESS), [hit()]
+        chooser = ida_search.hit_chooser(
+            "Results", ida_search.columns_for(ResultView.ADDRESS), [hit()]
         )
         chooser.OnInit()
         chooser.hits = [hit(), hit(ea=BASE + 4)]
@@ -159,12 +159,12 @@ class TestChooser:
         assert chooser.OnGetSize() == 2
 
     def test_an_empty_result_set_is_allowed(self, ida):
-        chooser = plugin.hit_chooser("Results", plugin.columns_for(ResultView.CODE))
+        chooser = ida_search.hit_chooser("Results", ida_search.columns_for(ResultView.CODE))
         chooser.OnInit()
         assert chooser.OnGetSize() == 0
 
     def test_show_hits_opens_a_window_with_the_given_title(self, ida):
-        plugin.show_hits("Byte search results", ResultView.ADDRESS, [hit()])
+        ida_search.show_hits("Byte search results", ResultView.ADDRESS, [hit()])
         (chooser,) = ida.choosers
         assert chooser.title == "Byte search results"
         assert chooser.shown
@@ -181,34 +181,34 @@ class TestValToPattern:
         ],
     )
     def test_the_width_follows_the_value(self, value, expected):
-        assert plugin.val_to_pattern(value) == expected
+        assert ida_search.val_to_pattern(value) == expected
 
     def test_the_result_parses_back_to_the_same_number(self, ida):
-        locator = parse.PatternLocator.from_string(plugin.val_to_pattern(0x1234))
+        locator = parse.PatternLocator.from_string(ida_search.val_to_pattern(0x1234))
         (candidate,) = locator.to_candidates()
         assert candidate.term.value == 0x1234
 
 
 class TestDefaultQuery:
     def test_the_cursor_value_seeds_the_query(self, ida):
-        assert plugin.build_default_query(context(cur_value=0x1234)) == "0x1234,u16"
+        assert ida_search.build_default_query(context(cur_value=0x1234)) == "0x1234,u16"
 
     def test_without_a_cursor_value_the_last_query_is_reused(self, ida):
-        assert plugin.build_default_query(context(), "hello,u") == "hello,u"
+        assert ida_search.build_default_query(context(), "hello,u") == "hello,u"
 
     def test_nothing_to_go_on_gives_an_empty_query(self, ida):
-        assert plugin.build_default_query(context()) == ""
+        assert ida_search.build_default_query(context()) == ""
 
 
 class TestSearchParameters:
     def parameters(self, ida, query="aa bb,h"):
-        params = plugin.search_parameters_t()
+        params = ida_search.search_parameters_t()
         params.set_patterns(parse.PatternLocator.from_string(query).to_pattern())
         params.set_range(ida.min_ea, ida.max_ea)
         return params
 
     def test_a_fresh_object_has_nothing_to_search_for(self):
-        assert not plugin.search_parameters_t().has_patterns()
+        assert not ida_search.search_parameters_t().has_patterns()
 
     def test_search_next_finds_the_following_occurrence(self, ida):
         ida.image = b"\xaa\xbb\x00\x00\xaa\xbb"
@@ -232,7 +232,7 @@ class TestSearchParameters:
 
     def test_without_patterns_there_is_nothing_to_find(self, ida):
         ida.image = b"\xaa\xbb"
-        assert plugin.search_parameters_t().search_next(BASE) is None
+        assert ida_search.search_parameters_t().search_next(BASE) is None
 
     def test_resetting_the_range_widens_it_to_the_database(self, ida):
         ida.image = b"\xaa\xbb\x00\x00\xaa\xbb"
@@ -249,7 +249,7 @@ class TestQuickSearchHandler:
     def test_a_match_opens_a_result_window(self, ida):
         ida.image = b"\x00\xde\xad\xbe\xef"
         ida.answer = "de ad be ef,h"
-        handler = plugin.binary_search_ah_t(plugin.search_parameters_t())
+        handler = ida_search.binary_search_ah_t(ida_search.search_parameters_t())
 
         assert handler.activate(context()) == 1
         (chooser,) = ida.choosers
@@ -258,7 +258,7 @@ class TestQuickSearchHandler:
     def test_no_match_says_so_instead_of_opening_a_window(self, ida):
         ida.image = b"\x00" * 8
         ida.answer = "de ad be ef,h"
-        handler = plugin.binary_search_ah_t(plugin.search_parameters_t())
+        handler = ida_search.binary_search_ah_t(ida_search.search_parameters_t())
 
         assert handler.activate(context()) == 0
         assert ida.info_messages == ["Pattern not found"]
@@ -266,31 +266,31 @@ class TestQuickSearchHandler:
 
     def test_an_empty_query_does_nothing(self, ida):
         ida.answer = ""
-        handler = plugin.binary_search_ah_t(plugin.search_parameters_t())
+        handler = ida_search.binary_search_ah_t(ida_search.search_parameters_t())
         assert handler.activate(context()) == 0
         assert ida.choosers == []
 
     def test_the_query_is_remembered_for_next_time(self, ida):
         ida.image = b"\xde\xad\xbe\xef"
         ida.answer = "de ad be ef,h"
-        handler = plugin.binary_search_ah_t(plugin.search_parameters_t())
+        handler = ida_search.binary_search_ah_t(ida_search.search_parameters_t())
         handler.activate(context())
         assert handler.last_query == "de ad be ef,h"
 
     def test_the_patterns_are_handed_to_the_next_prev_state(self, ida):
         ida.image = b"\xde\xad\xbe\xef"
         ida.answer = "de ad be ef,h"
-        params = plugin.search_parameters_t()
-        plugin.binary_search_ah_t(params).activate(context())
+        params = ida_search.search_parameters_t()
+        ida_search.binary_search_ah_t(params).activate(context())
         assert params.has_patterns()
 
 
 class TestNextPrevHandler:
     def prepared(self, ida, direction):
-        params = plugin.search_parameters_t()
+        params = ida_search.search_parameters_t()
         params.set_patterns(parse.PatternLocator.from_string("aa bb,h").to_pattern())
         params.set_range(ida.min_ea, ida.max_ea)
-        return plugin.binary_search_next_ah_t(params, direction)
+        return ida_search.binary_search_next_ah_t(params, direction)
 
     def test_next_jumps_to_the_following_match(self, ida):
         ida.image = b"\xaa\xbb\x00\x00\xaa\xbb"
@@ -308,7 +308,7 @@ class TestNextPrevHandler:
         assert ida.info_messages == ["Pattern not found"]
 
     def test_without_a_previous_search_the_hotkey_is_inert(self, ida):
-        handler = plugin.binary_search_next_ah_t(plugin.search_parameters_t())
+        handler = ida_search.binary_search_next_ah_t(ida_search.search_parameters_t())
         assert handler.activate(context(cur_ea=BASE)) == 0
 
     def test_an_unknown_direction_is_a_programming_error(self, ida):
@@ -364,7 +364,7 @@ class _StubForm:
 class TestAdvancedSearchHandler:
     def run(self, monkeypatch, form):
         monkeypatch.setattr(ask_form, "binary_search_form", lambda *a, **k: form)
-        return plugin.advanced_search_ah_t(plugin.search_parameters_t())
+        return ida_search.advanced_search_ah_t(ida_search.search_parameters_t())
 
     def test_cancelling_the_form_runs_no_search(self, ida, monkeypatch):
         ida.image = b"\xde\xad\xbe\xef"
@@ -426,25 +426,25 @@ class TestAdvancedSearchHandler:
 
     def test_a_byte_search_seeds_the_next_prev_state(self, ida, monkeypatch):
         ida.image = b"\xde\xad\xbe\xef"
-        params = plugin.search_parameters_t()
+        params = ida_search.search_parameters_t()
         monkeypatch.setattr(
             ask_form,
             "binary_search_form",
             lambda *a, **k: _StubForm("de ad be ef,h", 1),
         )
-        plugin.advanced_search_ah_t(params).activate(context())
+        ida_search.advanced_search_ah_t(params).activate(context())
         assert params.has_patterns()
 
     def test_a_semantic_only_search_leaves_next_prev_alone(self, ida, monkeypatch):
         ida.add_function(FUNC_EA, pseudocode=[FakeLine("v1 = 0x1234;")])
-        params = plugin.search_parameters_t()
+        params = ida_search.search_parameters_t()
         mask = 1 << parse.backend_bit(PSEUDOCODE_SPEC)
         monkeypatch.setattr(
             ask_form,
             "binary_search_form",
             lambda *a, **k: _StubForm("0x1234,u32", mask),
         )
-        plugin.advanced_search_ah_t(params).activate(context())
+        ida_search.advanced_search_ah_t(params).activate(context())
         assert not params.has_patterns()
 
     def instruction_search(self, ida, monkeypatch, *, defined_code_only):
@@ -595,24 +595,24 @@ class TestGroupResolution:
     def test_a_hit_inside_a_function_belongs_to_that_function(self, ida):
         ida.image = b"\x00" * 0x40
         ida.add_function(FUNC_EA, name="sub_401000", size=0x20)
-        key = plugin._group_of(FUNC_EA + 8)
+        key = ida_search._group_of(FUNC_EA + 8)
         assert key == GroupKey(GroupKind.FUNCTION, FUNC_EA, "sub_401000")
 
     def test_a_hit_outside_any_function_belongs_to_its_segment(self, ida):
         ida.image = b"\x00" * 0x40
         ida.segments = [(BASE, BASE + 0x40, ".rdata")]
-        key = plugin._group_of(BASE + 8)
+        key = ida_search._group_of(BASE + 8)
         assert key == GroupKey(GroupKind.SEGMENT, BASE, ".rdata")
 
     def test_an_address_in_no_segment_has_no_group(self, ida):
         ida.image = b"\x00" * 0x10
         ida.segments = [(BASE, BASE + 0x10, ".text")]
-        assert plugin._group_of(BASE + 0x1000) is None
+        assert ida_search._group_of(BASE + 0x1000) is None
 
     def test_an_unnamed_function_falls_back_to_its_address(self, ida):
         ida.image = b"\x00" * 0x40
         ida.add_function(FUNC_EA, size=0x20)
-        assert plugin._group_of(FUNC_EA).name == hex(FUNC_EA)
+        assert ida_search._group_of(FUNC_EA).name == hex(FUNC_EA)
 
 
 class TestRecordingResults:
@@ -620,7 +620,7 @@ class TestRecordingResults:
         ida.image = b"\xde\xad\xbe\xef"
         ida.answer = "de ad be ef,h"
         registry = ResultRegistry()
-        plugin.binary_search_ah_t(plugin.search_parameters_t(), registry).activate(
+        ida_search.binary_search_ah_t(ida_search.search_parameters_t(), registry).activate(
             context()
         )
         (saved,) = registry.sets
@@ -632,7 +632,7 @@ class TestRecordingResults:
         ida.image = b"\x00" * 8
         ida.answer = "de ad be ef,h"
         registry = ResultRegistry()
-        plugin.binary_search_ah_t(plugin.search_parameters_t(), registry).activate(
+        ida_search.binary_search_ah_t(ida_search.search_parameters_t(), registry).activate(
             context()
         )
         assert len(registry) == 0
@@ -649,7 +649,7 @@ class TestRecordingResults:
             lambda *a, **k: _StubForm("0x1234,u32", mask),
         )
         registry = ResultRegistry()
-        plugin.advanced_search_ah_t(plugin.search_parameters_t(), registry).activate(
+        ida_search.advanced_search_ah_t(ida_search.search_parameters_t(), registry).activate(
             context()
         )
         assert [saved.backend_label for saved in registry.sets] == [
@@ -705,12 +705,12 @@ class TestCombineHandler:
 
         form = _StubCombineForm(registry.sets, op, **kwargs)
         monkeypatch.setattr(ask_form, "combine_results_form", lambda *a, **k: form)
-        return plugin.combine_ah_t(registry), form
+        return ida_search.combine_ah_t(registry), form
 
     def test_fewer_than_two_searches_explains_itself(self, ida):
         registry = ResultRegistry()
         registry.add("A", "Byte search", [hit()])
-        assert plugin.combine_ah_t(registry).activate(context()) == 0
+        assert ida_search.combine_ah_t(registry).activate(context()) == 0
         assert "at least two searches" in ida.info_messages[0]
         assert ida.choosers == []
 
@@ -755,7 +755,7 @@ class TestCombineHandler:
         form = _StubCombineForm(registry.sets, CombineOp.FIRST_ONLY)
         monkeypatch.setattr(ask_form, "combine_results_form", lambda *a, **k: form)
 
-        assert plugin.combine_ah_t(registry).activate(context()) == 0
+        assert ida_search.combine_ah_t(registry).activate(context()) == 0
         assert ida.info_messages == ["No group matches: in the first set only"]
 
     def test_selecting_nothing_says_so(self, ida, monkeypatch):
@@ -800,7 +800,7 @@ class TestClearResultsHandler:
         registry = ResultRegistry()
         registry.add("A", "Byte search", [hit()])
         registry.add("B", "Byte search", [hit()])
-        assert plugin.clear_results_ah_t(registry).activate(context()) == 1
+        assert ida_search.clear_results_ah_t(registry).activate(context()) == 1
         assert len(registry) == 0
         assert ida.info_messages == ["Forgot 2 recorded search result set(s)"]
 
@@ -871,21 +871,21 @@ class TestCombineForm:
 
 class TestPluginRegistration:
     def test_the_manifest_version_is_exposed(self):
-        assert plugin.PLUGIN_VERSION
+        assert ida_search.PLUGIN_VERSION
 
     def test_the_plugin_does_not_outlive_the_database(self):
         # Recorded results are scoped by the plugin's lifetime rather than by
         # a database token, which only holds while PLUGIN_FIX stays off.
-        assert not plugin.BinarySearchPlugin.flags & fake_ida.PLUGIN_FIX
+        assert not ida_search.BinarySearchPlugin.flags & fake_ida.PLUGIN_FIX
 
     def test_a_fresh_plugin_has_recorded_nothing(self, ida):
-        instance = plugin.BinarySearchPlugin()
+        instance = ida_search.BinarySearchPlugin()
         instance.init()
         assert len(instance.registry) == 0
         instance.term()
 
     def test_init_registers_every_hotkey_action(self, ida):
-        instance = plugin.BinarySearchPlugin()
+        instance = ida_search.BinarySearchPlugin()
         assert instance.init() == fake_ida.PLUGIN_KEEP
         registered = set(fake_ida.REGISTERED_ACTIONS)
         assert {
@@ -899,7 +899,7 @@ class TestPluginRegistration:
         instance.term()
 
     def test_the_searches_and_the_combine_share_one_registry(self, ida):
-        instance = plugin.BinarySearchPlugin()
+        instance = ida_search.BinarySearchPlugin()
         instance.init()
         handlers = [
             fake_ida.REGISTERED_ACTIONS[name].handler
@@ -913,7 +913,7 @@ class TestPluginRegistration:
         instance.term()
 
     def test_term_unregisters_what_init_registered(self, ida):
-        instance = plugin.BinarySearchPlugin()
+        instance = ida_search.BinarySearchPlugin()
         instance.init()
         instance.term()
         assert instance.search_bytes_action_name not in fake_ida.REGISTERED_ACTIONS

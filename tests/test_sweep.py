@@ -12,8 +12,8 @@ from __future__ import annotations
 
 import pytest
 
-import parse
-from backend import (
+from idasearch import parse
+from idasearch.backend import (
     BACKENDS,
     BackendOptions,
     CTreeVisitor,
@@ -27,7 +27,7 @@ from backend import (
     search_pseudocode,
     sweep_functions,
 )
-from model import SearchBackend
+from idasearch.model import SearchBackend
 
 import fake_ida
 from fake_ida import (

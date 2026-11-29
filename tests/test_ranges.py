@@ -5,15 +5,15 @@ import struct
 
 import pytest
 
-from backend import (
+from idasearch.backend import (
     ByteSearchBackend,
     CTreeBackend,
     Endian,
     MicrocodeBackend,
 )
-from ir import FloatRangeTerm, FloatTerm, NumberTerm, RangeTerm
-from model import SearchCandidate, SearchMeaning
-from range_patterns import float_range_patterns, integer_range_patterns
+from idasearch.ir import FloatRangeTerm, FloatTerm, NumberTerm, RangeTerm
+from idasearch.model import SearchCandidate, SearchMeaning
+from idasearch.range_patterns import float_range_patterns, integer_range_patterns
 
 
 def candidate(term, name: str = "Range") -> SearchCandidate:

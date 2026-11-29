@@ -11,8 +11,8 @@ from __future__ import annotations
 
 import pytest
 
-import parse
-from backend import (
+from idasearch import parse
+from idasearch.backend import (
     BACKENDS,
     BackendOptions,
     QueryKind,
@@ -22,7 +22,7 @@ from backend import (
     run_searches,
     selected_backends,
 )
-from ir import (
+from idasearch.ir import (
     BytesTerm,
     FloatRangeTerm,
     FloatTerm,
@@ -30,7 +30,7 @@ from ir import (
     RangeTerm,
     TextTerm,
 )
-from model import SearchBackend
+from idasearch.model import SearchBackend
 
 from fake_ida import FakeExpr, FakeLine, FakeMop, cot_num
 

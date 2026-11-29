@@ -10,15 +10,15 @@ from __future__ import annotations
 
 import pytest
 
-from ir import (
+from idasearch.ir import (
     NumberTerm,
     TextTerm,
     BytesTerm,
     FloatTerm,
     RangeTerm,
 )
-from model import SearchCandidate
-from frontend import (
+from idasearch.model import SearchCandidate
+from idasearch.frontend import (
     Types,
     AliasToType,
     HexBytesSpec,
@@ -43,8 +43,8 @@ from frontend import (
     UnsignedQuadSpec,
     RangeSpec,
 )
-from backend import ByteSearchBackend, Endian
-from parse import PatternLocator
+from idasearch.backend import ByteSearchBackend, Endian
+from idasearch.parse import PatternLocator
 
 from helpers import candidate_for, only_term
 

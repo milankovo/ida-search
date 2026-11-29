@@ -10,7 +10,7 @@ import typing
 from dataclasses import dataclass, replace
 from enum import Enum
 
-from ir import (
+from .ir import (
     FloatRangeTerm,
     FloatTerm,
     NumberTerm,

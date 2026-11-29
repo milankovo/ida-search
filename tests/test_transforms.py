@@ -4,11 +4,11 @@ from contextlib import contextmanager
 
 import pytest
 
-from backend import BACKENDS, Pattern
-from frontend import MagicSpec, TextSpec
-from model import SearchMeaning
-from parse import MAX_PATTERN_EXPANSION, PatternLocator
-from transforms import (
+from idasearch.backend import BACKENDS, Pattern
+from idasearch.frontend import MagicSpec, TextSpec
+from idasearch.model import SearchMeaning
+from idasearch.parse import MAX_PATTERN_EXPANSION, PatternLocator
+from idasearch.transforms import (
     Base64Transform,
     HexStringTransform,
     TransformSpec,

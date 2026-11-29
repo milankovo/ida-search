@@ -33,9 +33,9 @@ import enum
 import logging
 
 import idaapi
-import parse
-from combine import CombineOp, ResultSet
-from ir import FloatTerm, NumberTerm, TextTerm
+from . import parse
+from .combine import CombineOp, ResultSet
+from .ir import FloatTerm, NumberTerm, TextTerm
 
 
 logger = logging.getLogger("ida-search")

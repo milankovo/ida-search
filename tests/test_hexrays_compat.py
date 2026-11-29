@@ -7,7 +7,7 @@ the fragile attribute reads are the only thing being asserted.
 
 from __future__ import annotations
 
-import hexrays_compat
+from idasearch import hexrays_compat
 
 
 class FakeNumber:

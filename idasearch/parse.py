@@ -19,7 +19,7 @@ from __future__ import annotations
 import typing
 from itertools import groupby
 
-from ir import (
+from .ir import (
     SearchTerm,
     NumberTerm,
     TextTerm,
@@ -28,8 +28,8 @@ from ir import (
     RangeTerm,
     FloatRangeTerm,
 )
-from model import SearchBackend, SearchCandidate, TermSet
-from frontend import (
+from .model import SearchBackend, SearchCandidate, TermSet
+from .frontend import (
     TypeSpec,
     Types,
     AliasToType,
@@ -37,7 +37,7 @@ from frontend import (
     UnicodeSpec,
     MagicSpec,
 )
-from backend import (
+from .backend import (
     BACKENDS,
     BackendOptions,
     BackendSpec,
@@ -56,7 +56,7 @@ from backend import (
     search_byte_patterns,
     selected_backends,
 )
-from transforms import TransformSpec, get_transform, list_transforms
+from .transforms import TransformSpec, get_transform, list_transforms
 
 
 __all__ = [

@@ -12,15 +12,15 @@ import struct
 
 import pytest
 
-from ir import (
+from idasearch.ir import (
     NumberTerm,
     TextTerm,
     BytesTerm,
     FloatTerm,
     RangeTerm,
 )
-from model import TermSet
-from frontend import (
+from idasearch.model import TermSet
+from idasearch.frontend import (
     HexBytesSpec,
     TextSpec,
     DoubleSpec,
@@ -28,7 +28,7 @@ from frontend import (
     SignedIntSpec,
     AddressSpec,
 )
-from backend import (
+from idasearch.backend import (
     BACKENDS,
     ByteSearchBackend,
     Endian,
@@ -37,7 +37,7 @@ from backend import (
     CTreeBackend,
     PseudocodeTextBackend,
 )
-from parse import PatternLocator, help, overview, html_overview
+from idasearch.parse import PatternLocator, help, overview, html_overview
 
 from helpers import candidate_for
 

@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from ir import FloatRangeTerm, FloatTerm, NumberTerm, RangeTerm, SearchTerm
+from .ir import FloatRangeTerm, FloatTerm, NumberTerm, RangeTerm, SearchTerm
 
 
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")

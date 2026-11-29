@@ -10,14 +10,14 @@ from __future__ import annotations
 
 import pytest
 
-from ir import (
+from idasearch.ir import (
     NumberTerm,
     TextTerm,
     FloatTerm,
     FloatRangeTerm,
     RangeTerm,
 )
-from model import (
+from idasearch.model import (
     SearchBackend,
     SearchMeaning,
     SearchCandidate,

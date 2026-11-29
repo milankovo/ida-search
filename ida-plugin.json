@@ -3,7 +3,7 @@
     "plugin": {
         "name": "ida-search",
         "version": "0.4.0",
-        "entryPoint": "plugin.py",
+        "entryPoint": "ida_search.py",
         "description": "010 Editor-style type-aware binary and GUID search with five backends: raw bytes, instruction operands, Hex-Rays microcode, ctree AST, and pseudocode text.",
         "license": "MIT",
         "idaVersions": ">=9.0",

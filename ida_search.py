@@ -31,9 +31,9 @@ from pathlib import Path
 
 import idaapi
 
-import parse
-import ask_form
-from combine import (
+from idasearch import parse
+from idasearch import ask_form
+from idasearch.combine import (
     CombinedGroup,
     GroupKey,
     GroupKind,
@@ -41,7 +41,7 @@ from combine import (
     ResultSet,
     combine,
 )
-from model import SearchHit
+from idasearch.model import SearchHit
 
 SELECTION_THRESHOLD = 64
 PLUGIN_DISPLAY_NAME = "IDA Search"
