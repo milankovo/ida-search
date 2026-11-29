@@ -18,14 +18,15 @@ Inspired by: https://www.sweetscape.com/010editor/manual/Find.htm
 
 import json
 import logging
-from pathlib import Path
 import typing
+from dataclasses import dataclass
+from pathlib import Path
 
 import idaapi
 
 import parse
 import ask_form
-from ida_bytes import __to_bytevec
+from model import SearchHit
 
 SELECTION_THRESHOLD = 64
 PLUGIN_DISPLAY_NAME = "IDA Search"
@@ -48,6 +49,8 @@ PLUGIN_REPOSITORY_URL = PLUGIN_MANIFEST["urls"]["repository"]
 
 
 class search_parameters_t:
+    """Ctrl-B / Ctrl-Shift-B navigation state: what to find and where."""
+
     def __init__(self):
         self.start_ea = idaapi.BADADDR
         self.end_ea = idaapi.BADADDR
@@ -55,56 +58,37 @@ class search_parameters_t:
         self.byte_patterns: list[parse.Pattern] = []
 
     def __str__(self):
-        return f"search_parameters_t(start={self.start_ea:#x}, end={self.end_ea:#x}, patterns={len(self.byte_patterns)})"
+        return (
+            f"search_parameters_t(start={self.start_ea:#x}, "
+            f"end={self.end_ea:#x}, patterns={len(self.byte_patterns)})"
+        )
 
     def has_patterns(self) -> bool:
         return bool(self.byte_patterns)
 
-    def search_next(self, start_ea: int):
-        """
-        Search for the next occurence of the pattern
-        """
+    def _step(self, from_ea: int, to_ea: int, direction: int) -> SearchHit | None:
+        compiled, flags = parse.compile_patterns(self.byte_patterns)
+        ea, index = idaapi.bin_search(from_ea, to_ea, compiled, direction | flags)
+        if ea == idaapi.BADADDR:
+            return None
+        return parse.byte_hit(self.byte_patterns, ea, index)
+
+    def _in_range(self, ea: int) -> bool:
+        return self.start_ea <= ea < self.end_ea
+
+    def search_next(self, start_ea: int) -> SearchHit | None:
+        """Find the next occurrence at or after *start_ea*."""
         if not self.has_patterns():
-            return idaapi.BADADDR
+            return None
+        end_ea = self.end_ea if self._in_range(start_ea) else idaapi.inf_get_max_ea()
+        return self._step(start_ea, end_ea, idaapi.BIN_SEARCH_FORWARD)
 
-        patterns, flags = self.compile_search_patterns()
-
-        if self.start_ea <= start_ea < self.end_ea:
-            ea, _ = idaapi.bin_search(
-                start_ea, self.end_ea, patterns, idaapi.BIN_SEARCH_FORWARD | flags
-            )
-            return ea
-
-        ea, _ = idaapi.bin_search(
-            start_ea,
-            idaapi.inf_get_max_ea(),
-            patterns,
-            idaapi.BIN_SEARCH_FORWARD | flags,
-        )
-        return ea
-
-    def search_prev(self, start_ea: int):
-        """
-        Search for the previous occurence of the pattern
-        """
+    def search_prev(self, start_ea: int) -> SearchHit | None:
+        """Find the previous occurrence before *start_ea*."""
         if not self.has_patterns():
-            return idaapi.BADADDR
-
-        patterns, flags = self.compile_search_patterns()
-
-        if self.start_ea <= start_ea < self.end_ea:
-            ea, _ = idaapi.bin_search(
-                self.start_ea, start_ea, patterns, idaapi.BIN_SEARCH_BACKWARD | flags
-            )
-            return ea
-
-        ea, _ = idaapi.bin_search(
-            idaapi.inf_get_min_ea(),
-            start_ea,
-            patterns,
-            idaapi.BIN_SEARCH_BACKWARD | flags,
-        )
-        return ea
+            return None
+        from_ea = self.start_ea if self._in_range(start_ea) else idaapi.inf_get_min_ea()
+        return self._step(from_ea, start_ea, idaapi.BIN_SEARCH_BACKWARD)
 
     def reset_range(self):
         self.start_ea = idaapi.BADADDR
@@ -117,82 +101,169 @@ class search_parameters_t:
     def set_patterns(self, byte_patterns: list[parse.Pattern]):
         self.byte_patterns = byte_patterns
 
-    def search_all(self) -> typing.Generator[tuple[int, int], None, None]:
-        """
-        Search for all occurences of the pattern
-        """
-        if not self.has_patterns():
-            return
 
-        patterns, flags = self.compile_search_patterns()
-
-        from backend import wait_box
-
-        with wait_box("Searching bytes..."):
-            ea = self.start_ea
-            while ea < self.end_ea:
-                ea, idx = idaapi.bin_search(
-                    ea, self.end_ea, patterns, flags | idaapi.BIN_SEARCH_FORWARD
-                )
-                if ea == idaapi.BADADDR:
-                    break
-
-                yield ea, len(patterns[idx].bytes)
-                ea += 1
-                if ea % 0x10000 == 0:
-                    idaapi.show_addr(ea)
-                if idaapi.user_cancelled():
-                    return
-
-    def compile_search_patterns(self):
-        patterns = idaapi.compiled_binpat_vec_t()
-
-        flags = 0
-        for p in self.byte_patterns:
-            add_pattern(patterns, p.data, p.mask)
-            if p.mask is not None and p.strict_mask:
-                flags |= idaapi.BIN_SEARCH_BITMASK
-        return patterns, flags
+# ---------------------------------------------------------------------------
+# Result presentation
+# ---------------------------------------------------------------------------
 
 
-class address_chooser(idaapi.Choose):
+def _func_name(ea: int) -> str:
+    return idaapi.get_func_name(ea) or idaapi.get_name(ea) or ""
+
+
+def _hex_bytes(ea: int, size: int) -> str:
+    return (idaapi.get_bytes(ea, size) or b"").hex(" ")
+
+
+def _disasm(ea: int, *, force_code: bool) -> str:
+    flags = idaapi.GENDSM_REMOVE_TAGS
+    if force_code:
+        flags |= idaapi.GENDSM_FORCE_CODE
+    return (idaapi.generate_disasm_line(ea, flags) or "").strip()
+
+
+DISASM_SEPARATOR = " ; "
+MAX_DISASM_ITEMS = 8
+
+
+def _covered_items(ea: int, length: int) -> list[int]:
+    """Heads of the items IDA already defined that ``[ea, ea + length)`` touches.
+
+    The walk never decodes anything: it follows defined heads only, so bytes
+    IDA has not disassembled end the list instead of being forced into code.
     """
-    based on ida/python/examples/ui/tabular_views/custom/func_chooser.py
+    end_ea = ea + max(length, 1)
+    heads: list[int] = []
+    current = idaapi.get_item_head(ea)
+    while current < end_ea:
+        if not idaapi.is_head(idaapi.get_flags(current)):
+            break
+        heads.append(current)
+        item_end = idaapi.get_item_end(current)
+        if item_end <= current:
+            break
+        current = item_end
+    return heads
+
+
+def _disasm_match(hit: SearchHit, *, force_code: bool) -> str:
+    """Every item the match spans, or the single line when nothing is defined."""
+    heads = _covered_items(hit.ea, hit.length or 1)
+    if not heads:
+        return _disasm(hit.ea, force_code=force_code)
+
+    lines = [
+        line
+        for head in heads[:MAX_DISASM_ITEMS]
+        if (line := _disasm(head, force_code=force_code))
+    ]
+    if len(heads) > MAX_DISASM_ITEMS:
+        lines.append("...")
+    return DISASM_SEPARATOR.join(lines)
+
+
+@dataclass(frozen=True)
+class Column:
+    """One chooser column: its header, its width, and how to fill it."""
+
+    title: str
+    width: int
+    flags: int
+    value: typing.Callable[[SearchHit], str]
+
+
+def _address_columns(*, force_code: bool) -> tuple[Column, ...]:
+    return (
+        Column("Address", 10, idaapi.Choose.CHCOL_EA, lambda hit: hex(hit.ea)),
+        Column(
+            "Function", 15, idaapi.Choose.CHCOL_FNAME, lambda hit: _func_name(hit.ea)
+        ),
+        Column("Match", 35, idaapi.Choose.CHCOL_PLAIN, SearchHit.display_meanings),
+        Column(
+            "Bytes",
+            15,
+            idaapi.Choose.CHCOL_HEX,
+            lambda hit: _hex_bytes(hit.ea, hit.length or 1),
+        ),
+        Column(
+            "Instruction" if force_code else "Item",
+            30,
+            idaapi.Choose.CHCOL_PLAIN,
+            lambda hit: _disasm_match(hit, force_code=force_code),
+        ),
+    )
+
+
+def _detail_columns() -> tuple[Column, ...]:
+    return (
+        Column("Address", 10, idaapi.Choose.CHCOL_EA, lambda hit: hex(hit.ea)),
+        Column(
+            "Function", 15, idaapi.Choose.CHCOL_FNAME, lambda hit: _func_name(hit.ea)
+        ),
+        Column("Match", 35, idaapi.Choose.CHCOL_PLAIN, SearchHit.display_meanings),
+        Column("Detail", 40, idaapi.Choose.CHCOL_PLAIN, lambda hit: hit.detail or ""),
+    )
+
+
+def _pseudocode_columns() -> tuple[Column, ...]:
+    return (
+        Column(
+            "Function", 15, idaapi.Choose.CHCOL_FNAME, lambda hit: _func_name(hit.ea)
+        ),
+        Column(
+            "Line",
+            5,
+            idaapi.Choose.CHCOL_DEC,
+            lambda hit: "" if hit.line_number is None else str(hit.line_number),
+        ),
+        Column("Match", 35, idaapi.Choose.CHCOL_PLAIN, SearchHit.display_meanings),
+        Column(
+            "Text",
+            60,
+            idaapi.Choose.CHCOL_PLAIN,
+            lambda hit: (hit.detail or "").strip(),
+        ),
+    )
+
+
+def columns_for(view: parse.ResultView) -> tuple[Column, ...]:
+    match view:
+        case parse.ResultView.ADDRESS:
+            return _address_columns(force_code=False)
+        case parse.ResultView.CODE:
+            return _address_columns(force_code=True)
+        case parse.ResultView.DETAIL:
+            return _detail_columns()
+        case parse.ResultView.PSEUDOCODE:
+            return _pseudocode_columns()
+
+
+class hit_chooser(idaapi.Choose):
+    """Tabular view of search hits, laid out by a column description.
+
+    Based on ida/python/examples/ui/tabular_views/custom/func_chooser.py.
     """
 
-    def __init__(self, title, eas: list[tuple[int, int]] | None = None):
+    def __init__(
+        self,
+        title: str,
+        columns: tuple[Column, ...],
+        hits: list[SearchHit] | None = None,
+    ):
         idaapi.Choose.__init__(
             self,
             title,
-            [
-                ["Address", 10 | idaapi.Choose.CHCOL_EA],
-                [
-                    "Function",
-                    15 | idaapi.Choose.CHCOL_FNAME,
-                ],
-                ["Bytes", 15 | idaapi.Choose.CHCOL_HEX],
-                ["Instruction", 30 | idaapi.Choose.CHCOL_PLAIN],
-            ],
+            [[column.title, column.width | column.flags] for column in columns],
         )
-
-        if eas is None:
-            eas = []
-        self.items = []
-        self.eas = eas
+        self.columns = columns
+        self.hits = hits or []
+        self.items: list[list] = []
         self.icon = idaapi.get_icon_id_by_name("resources/menu/OpenFunctions.svg")
 
     def OnInit(self):
-        def dis(ea):
-            return idaapi.generate_disasm_line(ea, idaapi.GENDSM_REMOVE_TAGS | idaapi.GENDSM_FORCE_CODE).strip()
-
-        def nm(ea):
-            return idaapi.get_func_name(ea) or idaapi.get_name(ea) or ""
-
-        def get_hexbytes(ea, sz):
-            return idaapi.get_bytes(ea, sz).hex(" ")
-
         self.items = [
-            [hex(ea), nm(ea), get_hexbytes(ea, sz), dis(ea), ea] for ea, sz in self.eas
+            [column.value(hit) for column in self.columns] + [hit.ea]
+            for hit in self.hits
         ]
         return True
 
@@ -211,158 +282,13 @@ class address_chooser(idaapi.Choose):
         return [idaapi.Choose.ALL_CHANGED] + self.adjust_last_item(n)
 
 
-def show_addresses(eas: list[tuple[int, int]], modal=False):
-    c = address_chooser("Search results", eas)
-    c.Show(modal=modal)
-
-
-class result_chooser(idaapi.Choose):
-    """Chooser for ``(ea, description)`` results (microcode, ctree, insn operand)."""
-
-    def __init__(self, title, results: list[tuple[int, str]] | None = None):
-        idaapi.Choose.__init__(
-            self,
-            title,
-            [
-                ["Address", 10 | idaapi.Choose.CHCOL_EA],
-                ["Function", 15 | idaapi.Choose.CHCOL_FNAME],
-                ["Description", 40 | idaapi.Choose.CHCOL_PLAIN],
-            ],
-        )
-        self.results = results or []
-        self.items = []
-        self.icon = idaapi.get_icon_id_by_name("resources/menu/OpenFunctions.svg")
-
-    def OnInit(self):
-        def nm(ea):
-            return idaapi.get_func_name(ea) or idaapi.get_name(ea) or ""
-
-        self.items = [[hex(ea), nm(ea), desc, ea] for ea, desc in self.results]
-        return True
-
-    def OnGetSize(self):
-        return len(self.items)
-
-    def OnGetLine(self, n):
-        return self.items[n]
-
-    def OnGetEA(self, n):
-        return self.items[n][-1]
-
-    def OnRefresh(self, n):
-        self.OnInit()
-        return [idaapi.Choose.ALL_CHANGED] + self.adjust_last_item(n)
-
-
-def show_results(title: str, results: list[tuple[int, str]], modal=False):
-    c = result_chooser(title, results)
-    c.Show(modal=modal)
-
-
-class pseudocode_chooser(idaapi.Choose):
-    """Chooser for ``(func_ea, line_text, line_no)`` pseudocode results."""
-
-    def __init__(self, title, results: list[tuple[int, str, int]] | None = None):
-        idaapi.Choose.__init__(
-            self,
-            title,
-            [
-                ["Function", 15 | idaapi.Choose.CHCOL_FNAME],
-                ["Line", 5 | idaapi.Choose.CHCOL_DEC],
-                ["Text", 60 | idaapi.Choose.CHCOL_PLAIN],
-            ],
-        )
-        self.results = results or []
-        self.items = []
-        self.icon = idaapi.get_icon_id_by_name("resources/menu/OpenFunctions.svg")
-
-    def OnInit(self):
-        def nm(ea):
-            return idaapi.get_func_name(ea) or idaapi.get_name(ea) or ""
-
-        self.items = [
-            [nm(func_ea), str(line_no), text.strip(), func_ea]
-            for func_ea, text, line_no in self.results
-        ]
-        return True
-
-    def OnGetSize(self):
-        return len(self.items)
-
-    def OnGetLine(self, n):
-        return self.items[n]
-
-    def OnGetEA(self, n):
-        return self.items[n][-1]
-
-    def OnRefresh(self, n):
-        self.OnInit()
-        return [idaapi.Choose.ALL_CHANGED] + self.adjust_last_item(n)
-
-
-def show_pseudocode_results(
-    title: str, results: list[tuple[int, str, int]], modal=False
-):
-    c = pseudocode_chooser(title, results)
-    c.Show(modal=modal)
-
-
-def test_search():
-    # test search
-    patterns = idaapi.compiled_binpat_vec_t()
-    add_pattern(patterns, b"\x90\x90\x90", b"\xff\xff\xff")
-    ea, _ = idaapi.bin_search(
-        idaapi.inf_get_max_ea(),
-        idaapi.inf_get_max_ea(),
-        patterns,
-        idaapi.BIN_SEARCH_FORWARD,
-    )
-    logger.info("test_search result: %s", hex(ea))
-
-
-def test_parse_binpat_str():
-    patterns = idaapi.compiled_binpat_vec_t()
-    idaapi.parse_binpat_str(patterns, 0, "90 ? 90", 16, idaapi.BPU_1B)
-    logger.info("compiled patterns: %s", patterns.size())
-    for i in range(patterns.size()):
-        logger.info("pattern[%s].bytes=%s", i, patterns[i].bytes)
-        logger.info("pattern[%s].mask=%s", i, patterns[i].mask)
-
-
-def add_pattern(
-    patterns: idaapi.compiled_binpat_vec_t, data: bytes, mask: bytes | None = None
-):
-    p0 = patterns.push_back()
-    p0.bytes = __to_bytevec(data)
-    if mask is not None:
-        p0.mask = __to_bytevec(mask)
-
-
-def search_bytes(
-    byte_pattern: bytes, start_ea: int | None = None, end_ea: int | None = None
-):
-    """
-    Search for a byte pattern in the database
-    """
-    patterns = idaapi.compiled_binpat_vec_t()
-
-    if start_ea is None:
-        # lowest address
-        start_ea = idaapi.inf_get_min_ea()
-    if end_ea is None:
-        # highest address
-        end_ea = idaapi.inf_get_max_ea()
-
-    # idaapi.parse_binpat_str(patterns, start_ea, s, 16, idaapi.BPU_1B)
-    add_pattern(patterns, byte_pattern)
-
-    ea = start_ea
-    while ea < end_ea:
-        ea, _ = idaapi.bin_search(ea, end_ea, patterns, idaapi.BIN_SEARCH_FORWARD)
-        if ea == idaapi.BADADDR:
-            break
-        yield ea
-        ea += 1
+def show_hits(
+    title: str,
+    view: parse.ResultView,
+    hits: list[SearchHit],
+    modal: bool = False,
+) -> None:
+    hit_chooser(title, columns_for(view), hits).Show(modal=modal)
 
 
 def val_to_pattern(val: int):
@@ -402,14 +328,17 @@ def build_default_query(ctx: idaapi.action_ctx_base_t, last_query: str = "") -> 
         ok, sel_start, sel_end = idaapi.read_range_selection(ctx.widget)
         if ok:
             selected_bytes = idaapi.get_bytes(sel_start, sel_end - sel_start)
-            if selected_bytes is not None and len(selected_bytes) <= SELECTION_THRESHOLD:
+            if (
+                selected_bytes is not None
+                and len(selected_bytes) <= SELECTION_THRESHOLD
+            ):
                 default_query = selected_bytes.hex(" ") + ",h"
 
     return default_query
 
 
 class binary_search_ah_t(idaapi.action_handler_t):
-    def __init__(self, search_parameters: search_parameters_t | None = None):
+    def __init__(self, search_parameters: search_parameters_t):
         super().__init__()
         self.last_query = ""
         self.search_parameters = search_parameters
@@ -424,7 +353,10 @@ class binary_search_ah_t(idaapi.action_handler_t):
             if ok:
                 selected_bytes = idaapi.get_bytes(sel_start, sel_end - sel_start)
 
-                if selected_bytes is not None and len(selected_bytes) <= SELECTION_THRESHOLD:
+                if (
+                    selected_bytes is not None
+                    and len(selected_bytes) <= SELECTION_THRESHOLD
+                ):
                     default_query = selected_bytes.hex(" ") + ",h"
                 else:
                     start, end = sel_start, sel_end
@@ -434,25 +366,25 @@ class binary_search_ah_t(idaapi.action_handler_t):
         if not q:
             return 0
 
-        endian = "big" if idaapi.inf_is_be() else "little"
-        b = parse.PatternLocator.from_string(q, endian=endian, case_sensitive=False)
+        b = parse.PatternLocator.from_string(
+            q, endian=parse.Endian.from_ida(), case_sensitive=False
+        )
 
         byte_patterns = b.to_pattern()
-
-        if self.search_parameters is None:
-            self.search_parameters = search_parameters_t()
 
         self.search_parameters.set_patterns(byte_patterns)
         self.search_parameters.set_range(start, end)
 
-        eas = list(self.search_parameters.search_all())
+        hits = list(
+            parse.search_byte_patterns(byte_patterns, parse.SearchScope(start, end))
+        )
 
         self.last_query = q
-        if not eas:
+        if not hits:
             idaapi.info("Pattern not found")
             return 0
 
-        show_addresses(eas, modal=False)
+        show_hits("Search results", parse.ResultView.ADDRESS, hits)
         return 1
 
     def update(self, ctx: idaapi.action_ctx_base_t):
@@ -462,7 +394,7 @@ class binary_search_ah_t(idaapi.action_handler_t):
 class advanced_search_ah_t(idaapi.action_handler_t):
     """Open the unified search form with backend checkboxes."""
 
-    def __init__(self, search_parameters: search_parameters_t | None = None):
+    def __init__(self, search_parameters: search_parameters_t):
         super().__init__()
         self.last_query = ""
         self.last_backends_mask = 1
@@ -492,6 +424,7 @@ class advanced_search_ah_t(idaapi.action_handler_t):
         reqmat = form.get_reqmat()
         cmat = form.get_cmat()
         case_sensitive = form.get_case_sensitive()
+        defined_code_only = form.get_defined_code_only()
         form.Free()
 
         if not pattern_str:
@@ -503,65 +436,30 @@ class advanced_search_ah_t(idaapi.action_handler_t):
         self.last_reqmat = reqmat
         self.last_cmat = cmat
 
-        encodings = []
-        for i in range(1, idaapi.get_encoding_qty()):
-            encodings.append(idaapi.get_encoding_name(i))
-
         loc = parse.PatternLocator.from_string(
             pattern_str,
             endian=endian,
-            encodings=encodings or None,
+            encodings=ask_form.database_encodings() or None,
             case_sensitive=case_sensitive,
         )
 
-        start_ea = idaapi.inf_get_min_ea()
-        end_ea = idaapi.inf_get_max_ea()
+        scope = parse.SearchScope.whole_database()
+        options = parse.BackendOptions(
+            reqmat=reqmat, cmat=cmat, defined_code_only=defined_code_only
+        )
+        specs = parse.selected_backends(backends)
+        queries = loc.queries_for(specs)
+
+        byte_patterns = queries.get(parse.SearchBackend.BYTES)
+        if byte_patterns is not None:
+            self._remember_patterns(byte_patterns, scope)
 
         found_anything = False
-
-        if backends & (1 << ask_form.BACKEND_BYTES):
-            byte_patterns = loc.to_pattern()
-            if byte_patterns:
-                if self.search_parameters is None:
-                    self.search_parameters = search_parameters_t()
-                self.search_parameters.set_patterns(byte_patterns)
-                self.search_parameters.set_range(start_ea, end_ea)
-                eas = list(self.search_parameters.search_all())
-                if eas:
-                    found_anything = True
-                    show_addresses(eas, modal=False)
-
-        if backends & (1 << ask_form.BACKEND_INSN):
-            oq = loc.to_operand_query()
-            if oq is not None:
-                eas = list(parse.search_insn_operands(oq, start_ea, end_ea))
-                if eas:
-                    found_anything = True
-                    show_addresses(eas, modal=False)
-
-        if backends & (1 << ask_form.BACKEND_MICRO):
-            mq = loc.to_microcode_query(reqmat=reqmat)
-            if mq is not None:
-                results = list(parse.search_microcode(mq))
-                if results:
-                    found_anything = True
-                    show_results("Microcode search", results, modal=False)
-
-        if backends & (1 << ask_form.BACKEND_CTREE):
-            cq = loc.to_ctree_query(cmat=cmat)
-            if cq is not None:
-                results = list(parse.search_ctree(cq))
-                if results:
-                    found_anything = True
-                    show_results("CTree search", results, modal=False)
-
-        if backends & (1 << ask_form.BACKEND_PSEUDO):
-            pq = loc.to_pseudocode_query()
-            if pq is not None:
-                results = list(parse.search_pseudocode(pq))
-                if results:
-                    found_anything = True
-                    show_pseudocode_results("Pseudocode search", results, modal=False)
+        for run in parse.run_searches(specs, queries, scope, options):
+            if not run.hits:
+                continue
+            found_anything = True
+            show_hits(run.title, run.spec.result_view, run.hits)
 
         if not found_anything:
             idaapi.info("No results found")
@@ -569,36 +467,39 @@ class advanced_search_ah_t(idaapi.action_handler_t):
 
         return 1
 
+    def _remember_patterns(self, patterns, scope: parse.SearchScope) -> None:
+        """Let Ctrl-B / Ctrl-Shift-B continue the byte search just run."""
+        self.search_parameters.set_patterns(list(patterns))
+        self.search_parameters.set_range(scope.start_ea, scope.end_ea)
+
     def update(self, ctx: idaapi.action_ctx_base_t):
         return idaapi.AST_ENABLE_ALWAYS
 
 
 class binary_search_next_ah_t(idaapi.action_handler_t):
-    def __init__(
-        self, search_parameters: search_parameters_t | None = None, direction: int = 1
-    ):
+    def __init__(self, search_parameters: search_parameters_t, direction: int = 1):
         super().__init__()
         self.search_parameters = search_parameters
         self.direction = direction
 
     def activate(self, ctx: idaapi.action_ctx_base_t):
-        if self.search_parameters is None or not self.search_parameters.has_patterns():
+        if not self.search_parameters.has_patterns():
             return 0
 
         match self.direction:
             case 1:
-                ea = self.search_parameters.search_next(
+                hit = self.search_parameters.search_next(
                     idaapi.next_head(ctx.cur_ea, idaapi.inf_get_max_ea())
                 )
             case -1:
-                ea = self.search_parameters.search_prev(ctx.cur_ea)
+                hit = self.search_parameters.search_prev(ctx.cur_ea)
             case _:
                 raise ValueError("Invalid direction")
-        if ea == idaapi.BADADDR:
+        if hit is None:
             idaapi.info("Pattern not found")
             return 0
 
-        idaapi.jumpto(ea)
+        idaapi.jumpto(hit.ea)
         return 1
 
     def update(self, ctx):

@@ -36,6 +36,7 @@ class NumberTerm(SearchTerm):
     value: int
     width: int
     signed: bool
+    byte_orders: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -82,6 +83,7 @@ class FloatTerm(SearchTerm):
 
     value: float
     width: int
+    byte_orders: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -99,3 +101,16 @@ class RangeTerm(SearchTerm):
 
     low: int
     high: int
+    width: int | None = None
+    signed: bool = False
+    byte_orders: tuple[str, ...] | None = None
+
+
+@dataclass(frozen=True)
+class FloatRangeTerm(SearchTerm):
+    """A floating-point interval with an optional fixed byte order."""
+
+    low: float
+    high: float
+    width: int
+    byte_orders: tuple[str, ...] | None = None

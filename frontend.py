@@ -9,21 +9,37 @@ or search-strategy decisions happen here.
 To add a new input type:
     1. Subclass ``TypeSpec``.
     2. Set ``name``, ``aliases``, ``description``, ``category``, ``rank``.
-    3. Implement ``parse(value: str) -> list[SearchTerm]``.
+    3. Implement ``parse(value: str) -> list[SearchCandidate]``.
     4. The new class is auto-registered via ``TypeSpec.__init_subclass__``.
 
 The module also provides the routing layer:
-    - ``split_text_and_type(t)`` -- extract value and type specifier from
-      user input like ``"0x100,i32"``.
     - ``Types`` -- sorted list of all registered ``TypeSpec`` subclasses.
     - ``AliasToType`` -- alias string -> ``TypeSpec`` lookup dict.
+
+``PatternLocator._split_pipeline`` in ``parse.py`` is the single place that
+turns user input like ``"0x100,i32"`` or ``"hello,u|b64"`` into a value, a
+source ``TypeSpec``, and a transform chain.
 """
 
 from __future__ import annotations
 
+import ipaddress
+import logging
+import re
 from enum import IntFlag, auto
 
 from ir import SearchTerm, NumberTerm, TextTerm, BytesTerm, FloatTerm, RangeTerm
+from model import SearchCandidate, SearchMeaning
+from temporal import (
+    FORMAT_NAMES,
+    TIMESTAMP_FORMATS,
+    TemporalFormatError,
+    TimestampFormat,
+    build_timestamp_terms,
+)
+
+
+logger = logging.getLogger("ida-search")
 
 
 # ---------------------------------------------------------------------------
@@ -34,6 +50,9 @@ from ir import SearchTerm, NumberTerm, TextTerm, BytesTerm, FloatTerm, RangeTerm
 class PatternCategory(IntFlag):
     text = auto()
     hex = auto()
+    guid = auto()
+    network = auto()
+    timestamp = auto()
     signed = auto()
     unsigned = auto()
     float = auto()
@@ -64,12 +83,35 @@ class TypeSpec:
         _registry.append(cls)
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        """Parse *value* into one or more IR nodes.
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        """Parse *value* into one or more typed search candidates.
 
         Must be overridden by every concrete subclass.
         """
         raise NotImplementedError
+
+    @classmethod
+    def type_id(cls) -> str:
+        """Return the stable identifier used in structured search metadata."""
+        return next(alias for alias in cls.aliases if alias is not None and alias != "")
+
+    @classmethod
+    def candidate(
+        cls,
+        term: SearchTerm,
+        *,
+        variant: str | None = None,
+        representation: str | None = None,
+    ) -> SearchCandidate:
+        return SearchCandidate(
+            term=term,
+            meaning=SearchMeaning(
+                type_id=cls.type_id(),
+                type_name=cls.name,
+                variant=variant,
+                representation=representation,
+            ),
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -87,8 +129,8 @@ class TextSpec(TypeSpec):
     rank = 1
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        return [TextTerm(text=value, encoding=None)]
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        return [cls.candidate(TextTerm(text=value, encoding=None))]
 
 
 class ASCIISpec(TypeSpec):
@@ -101,8 +143,8 @@ class ASCIISpec(TypeSpec):
     rank = 2
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        return [TextTerm(text=value, encoding="ascii+latin1")]
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        return [cls.candidate(TextTerm(text=value, encoding="ascii+latin1"))]
 
 
 class UnicodeSpec(TypeSpec):
@@ -115,8 +157,8 @@ class UnicodeSpec(TypeSpec):
     rank = 3
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        return [TextTerm(text=value, encoding="unicode")]
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        return [cls.candidate(TextTerm(text=value, encoding="unicode"))]
 
 
 class EBCDICSpec(TypeSpec):
@@ -129,8 +171,8 @@ class EBCDICSpec(TypeSpec):
     rank = 5
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        return [TextTerm(text=value, encoding="cp500")]
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        return [cls.candidate(TextTerm(text=value, encoding="cp500"))]
 
 
 # ---------------------------------------------------------------------------
@@ -143,51 +185,343 @@ class HexBytesSpec(TypeSpec):
 
     Hex bytes can be entered without spaces.  Separators like commas,
     semicolons, curly braces, and ``0x`` prefixes are stripped.
-    Use ``??`` for wildcard bytes.
+    Use ``?`` or ``.`` for wildcard nibbles (``??``/``..`` for a full byte).
 
     Examples::
 
         453f,h          -> BytesTerm(b'\x45\x3f')
-        45 ?? 3f,h      -> BytesTerm(b'\x45\x00\x3f', mask=b'\xff\x00\xff')
+        45 4? 3f,h      -> BytesTerm(b'\x45\x40\x3f', mask=b'\xff\xf0\xff')
         0x41 0x42,h     -> BytesTerm(b'\x41\x42')
     """
 
     aliases = ["h"]
     name = "Hex Bytes"
     description = (
-        "Searches for a set of hex bytes.  Use ?? for wildcard bytes.  "
+        "Searches for hex bytes. Use ? or . for wildcard nibbles. "
         "Bytes can be entered without spaces."
     )
     category = PatternCategory.hex
     rank = 1
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
+    def parse(cls, value: str) -> list[SearchCandidate]:
         value = value.lower()
         for ch in ";{}":
             value = value.replace(ch, " ")
         value = value.replace(",", " ")
         value = value.replace("0x", "")
-        while "  " in value:
-            value = value.replace("  ", " ")
-        value = value.strip()
+        value = "".join(value.split()).replace(".", "?")
+        if len(value) % 2:
+            raise ValueError("Hex byte pattern must contain complete byte pairs")
 
-        if "??" in value:
-            parts = value.split("??")
-            in_bytes = [bytes.fromhex(x) for x in parts]
-            masks = [bytes.fromhex("FF" * len(x)) for x in in_bytes]
-            pattern = b"\x00".join(in_bytes)
-            mask = b"\x00".join(masks)
-            return [BytesTerm(data=pattern, mask=mask)]
+        data = bytearray()
+        mask = bytearray()
+        for offset in range(0, len(value), 2):
+            pair = value[offset : offset + 2]
+            data_byte = 0
+            mask_byte = 0
+            for nibble_index, char in enumerate(pair):
+                shift = 4 if nibble_index == 0 else 0
+                if char == "?":
+                    continue
+                try:
+                    nibble = int(char, 16)
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Invalid hex pattern character: {char!r}"
+                    ) from exc
+                data_byte |= nibble << shift
+                mask_byte |= 0xF << shift
+            data.append(data_byte)
+            mask.append(mask_byte)
 
-        return [BytesTerm(data=bytes.fromhex(value))]
+        if all(mask_byte == 0xFF for mask_byte in mask):
+            return [cls.candidate(BytesTerm(data=bytes(data)))]
+
+        strict = any(mask_byte not in (0, 0xFF) for mask_byte in mask)
+        return [
+            cls.candidate(
+                BytesTerm(
+                    data=bytes(data),
+                    mask=bytes(mask),
+                    strict_mask=strict,
+                )
+            )
+        ]
+
+
+_GUID_TEXT = (
+    r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-"
+    r"[0-9a-f]{4}-[0-9a-f]{12}"
+)
+_GUID_CANONICAL = re.compile(rf"^(?:{_GUID_TEXT}|\{{{_GUID_TEXT}\}})$")
+
+
+def _split_guid(value: str, *, require_canonical: bool) -> tuple[bytes, bytes]:
+    """Return the RFC 4122 and Windows mixed-endian forms of a GUID."""
+    normalized = value.strip().lower()
+    for prefix in ("urn:uuid:", "guid:"):
+        if normalized.startswith(prefix):
+            normalized = normalized[len(prefix) :]
+            break
+    normalized = normalized.strip()
+
+    if require_canonical and not _GUID_CANONICAL.fullmatch(normalized):
+        raise ValueError(f"Not a canonical GUID: {value!r}")
+
+    for separator in "{}()[]-":
+        normalized = normalized.replace(separator, "")
+    normalized = normalized.replace("0x", "").strip()
+    if len(normalized) != 32 or any(
+        char not in "0123456789abcdef" for char in normalized
+    ):
+        raise ValueError(f"Invalid GUID: {value!r}")
+
+    raw = bytes.fromhex(normalized)
+    windows = raw[0:4][::-1] + raw[4:6][::-1] + raw[6:8][::-1] + raw[8:16]
+    return raw, windows
+
+
+class GuidSpec(TypeSpec):
+    """Searches for complete GUIDs in RFC 4122 and Windows layouts."""
+
+    aliases = ["guid", "g"]
+    name = "GUID"
+    description = (
+        "searches for a 128-bit GUID/UUID in Windows mixed-endian and "
+        "RFC 4122 big-endian layouts."
+    )
+    category = PatternCategory.guid
+    rank = 1
+
+    @classmethod
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        raw, windows = _split_guid(value, require_canonical=True)
+        candidates = [
+            cls.candidate(
+                BytesTerm(data=windows),
+                variant="full",
+                representation="Windows layout",
+            )
+        ]
+        if raw != windows:
+            candidates.append(
+                cls.candidate(
+                    BytesTerm(data=raw),
+                    variant="full",
+                    representation="RFC 4122",
+                )
+            )
+        return candidates
+
+
+class GuidExSpec(TypeSpec):
+    """Searches for complete GUIDs and independently stored GUID fields."""
+
+    aliases = ["guidex", "gx"]
+    name = "GUID (parts)"
+    description = (
+        "searches for a GUID plus its first dword and trailing 8-byte "
+        "array (not used by Magic)."
+    )
+    category = PatternCategory.guid
+    rank = 5
+
+    @classmethod
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        raw, windows = _split_guid(value, require_canonical=False)
+        candidates = [
+            cls.candidate(
+                BytesTerm(data=windows),
+                variant="full",
+                representation="Windows layout",
+            )
+        ]
+        if raw != windows:
+            candidates.append(
+                cls.candidate(
+                    BytesTerm(data=raw),
+                    variant="full",
+                    representation="RFC 4122",
+                )
+            )
+        candidates.extend(
+            (
+                cls.candidate(
+                    BytesTerm(data=windows[0:4]),
+                    variant="Data1",
+                    representation="little-endian",
+                ),
+                cls.candidate(
+                    BytesTerm(data=raw[0:4]),
+                    variant="Data1",
+                    representation="big-endian",
+                ),
+                cls.candidate(
+                    BytesTerm(data=raw[8:16]),
+                    variant="Data4 — last 8 bytes",
+                ),
+            )
+        )
+        return candidates
+
+
+# ---------------------------------------------------------------------------
+# Network indicator parsers
+# ---------------------------------------------------------------------------
+
+
+class IPv4Spec(TypeSpec):
+    """Searches for a packed IPv4 address in network byte order."""
+
+    aliases = ["ipv4", "ip4"]
+    name = "IPv4"
+    description = "searches for a packed canonical IPv4 address."
+    category = PatternCategory.network
+    rank = 1
+
+    @classmethod
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        normalized = value.strip()
+        try:
+            address = ipaddress.IPv4Address(normalized)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError(f"Invalid canonical IPv4 address: {value!r}") from exc
+        return [cls.candidate(BytesTerm(data=address.packed))]
+
+
+class IPv6Spec(TypeSpec):
+    """Searches for a packed IPv6 address in network byte order."""
+
+    aliases = ["ipv6", "ip6"]
+    name = "IPv6"
+    description = "searches for a packed IPv6 address."
+    category = PatternCategory.network
+    rank = 1
+
+    @classmethod
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        normalized = value.strip()
+        if "%" in normalized:
+            raise ValueError(f"IPv6 scope IDs are not searchable: {value!r}")
+        try:
+            address = ipaddress.IPv6Address(normalized)
+        except ipaddress.AddressValueError as exc:
+            raise ValueError(f"Invalid IPv6 address: {value!r}") from exc
+        return [cls.candidate(BytesTerm(data=address.packed))]
+
+
+_MAC_SEPARATED = re.compile(
+    r"^(?:[0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}$"
+    r"|^(?:[0-9a-fA-F]{2}-){5}[0-9a-fA-F]{2}$"
+)
+_MAC_DOTTED = re.compile(r"^[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}\.[0-9a-fA-F]{4}$")
+
+
+class MacSpec(TypeSpec):
+    """Searches for a six-byte EUI-48 MAC address."""
+
+    aliases = ["mac"]
+    name = "MAC"
+    description = "searches for an EUI-48 MAC address."
+    category = PatternCategory.network
+    rank = 1
+
+    @classmethod
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        normalized = value.strip()
+        if _MAC_SEPARATED.fullmatch(normalized):
+            compact = normalized.replace(":", "").replace("-", "")
+        elif _MAC_DOTTED.fullmatch(normalized):
+            compact = normalized.replace(".", "")
+        else:
+            raise ValueError(f"Invalid EUI-48 MAC address: {value!r}")
+        return [cls.candidate(BytesTerm(data=bytes.fromhex(compact)))]
+
+
+# ---------------------------------------------------------------------------
+# Timestamp parsers
+# ---------------------------------------------------------------------------
+
+
+def _timestamp_candidates(value: str, format_id: str) -> list[SearchCandidate]:
+    return [
+        SearchCandidate(
+            term=result.term,
+            meaning=SearchMeaning(
+                type_id=format_id,
+                type_name=FORMAT_NAMES[format_id],
+                variant=result.interpretation,
+            ),
+        )
+        for result in build_timestamp_terms(value, format_id)
+    ]
+
+
+class TimestampSpec(TypeSpec):
+    """Searches one ISO-8601 value in all supported timestamp formats."""
+
+    aliases = ["timestamp", "ts"]
+    name = "Timestamp"
+    description = "searches common binary timestamp representations."
+    category = PatternCategory.timestamp
+    rank = 1
+
+    @classmethod
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        candidates: list[SearchCandidate] = []
+        for fmt in TIMESTAMP_FORMATS:
+            try:
+                candidates.extend(_timestamp_candidates(value, fmt.id))
+            except TemporalFormatError:
+                continue
+        if not candidates:
+            raise ValueError(f"No timestamp format can represent {value!r}")
+        return candidates
+
+
+def _make_timestamp_spec(fmt: TimestampFormat) -> type[TypeSpec]:
+    """One single-format ``TypeSpec`` per entry in ``TIMESTAMP_FORMATS``."""
+
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        try:
+            return _timestamp_candidates(value, fmt.id)
+        except TemporalFormatError as exc:
+            raise ValueError(str(exc)) from exc
+
+    return type(
+        fmt.spec_name,
+        (TypeSpec,),
+        {
+            "aliases": list(fmt.aliases),
+            "name": fmt.name,
+            "description": f"searches {fmt.name}.",
+            "category": PatternCategory.timestamp,
+            "rank": 5,
+            "parse": classmethod(parse),
+        },
+    )
+
+
+_TIMESTAMP_SPECS: dict[str, type[TypeSpec]] = {
+    fmt.id: _make_timestamp_spec(fmt) for fmt in TIMESTAMP_FORMATS
+}
+
+Unix32Spec = _TIMESTAMP_SPECS["unix32"]
+Unix64Spec = _TIMESTAMP_SPECS["unix64"]
+UnixMillisecondsSpec = _TIMESTAMP_SPECS["unixms"]
+FileTimeSpec = _TIMESTAMP_SPECS["filetime"]
+DosDateSpec = _TIMESTAMP_SPECS["dosdate"]
+DotNetTicksSpec = _TIMESTAMP_SPECS["dotticks"]
+WebKitTimeSpec = _TIMESTAMP_SPECS["webkit"]
+OleDateSpec = _TIMESTAMP_SPECS["oledate"]
 
 
 class MaskedBytesSpec(TypeSpec):
     r"""Searches for bytes with per-bit masks.
 
-    Every byte must be separated by a space.  Use ``?`` in place of a
-    digit to mask that position.  Supports ``0b`` (binary), ``0o``
+    Every byte must be separated by a space. Use ``?`` or ``.`` in place of
+    a digit to mask that position. Supports ``0b`` (binary), ``0o``
     (octal), and plain hex.  Alternatively, use ``byte/mask`` pairs.
 
     Grammar::
@@ -205,15 +539,15 @@ class MaskedBytesSpec(TypeSpec):
     aliases = ["m"]
     name = "Masked Bytes"
     description = (
-        "Searches for bytes with per-bit masks.  Use ? for masked digits.  "
+        "Searches for bytes with per-bit masks. Use ? or . for masked digits. "
         "Every byte must be separated by a space."
     )
     category = PatternCategory.hex
     rank = 2
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        value = value.replace(",", " ")
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        value = value.replace(".", "?").replace(",", " ")
         while "  " in value:
             value = value.replace("  ", " ")
         value = value.strip()
@@ -258,10 +592,18 @@ class MaskedBytesSpec(TypeSpec):
                 mask.append(to_mask(p, "0", "F"))
 
         if all(m == 0xFF for m in mask):
-            return [BytesTerm(data=bytes(in_bytes))]
+            return [cls.candidate(BytesTerm(data=bytes(in_bytes)))]
 
         strict = any(m != 0 and m != 0xFF for m in mask)
-        return [BytesTerm(data=bytes(in_bytes), mask=bytes(mask), strict_mask=strict)]
+        return [
+            cls.candidate(
+                BytesTerm(
+                    data=bytes(in_bytes),
+                    mask=bytes(mask),
+                    strict_mask=strict,
+                )
+            )
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -288,9 +630,9 @@ def _make_int_spec(
         "rank": rank,
     }
 
-    def parse(cls_, value: str) -> list[SearchTerm]:
+    def parse(cls_, value: str) -> list[SearchCandidate]:
         n = int(value, 0)
-        return [NumberTerm(value=n, width=width, signed=signed)]
+        return [cls_.candidate(NumberTerm(value=n, width=width, signed=signed))]
 
     cls_dict["parse"] = classmethod(parse)
     return type(name.replace(" ", ""), (TypeSpec,), cls_dict)
@@ -380,7 +722,7 @@ class AddressSpec(TypeSpec):
     rank = 4
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
+    def parse(cls, value: str) -> list[SearchCandidate]:
         normalized = value.strip().lower().replace("_", "")
         sign = -1 if normalized.startswith("-") else 1
         magnitude = normalized.lstrip("+-")
@@ -389,9 +731,9 @@ class AddressSpec(TypeSpec):
         if not magnitude:
             raise ValueError("Address value is empty")
 
-        n = int(value, 16)
+        n = sign * int(magnitude, 16)
         width = max(1, (len(magnitude) + 1) // 2)
-        return [NumberTerm(value=n, width=width, signed=(sign < 0))]
+        return [cls.candidate(NumberTerm(value=n, width=width, signed=(sign < 0)))]
 
 
 SignedOctaSpec = _make_int_spec(
@@ -465,7 +807,7 @@ class RangeSpec(TypeSpec):
     rank = 3
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
+    def parse(cls, value: str) -> list[SearchCandidate]:
         if ".." not in value:
             raise ValueError("Range requires 'low..high' syntax")
         low_s, high_s = value.split("..", 1)
@@ -473,7 +815,7 @@ class RangeSpec(TypeSpec):
         high = int(high_s.strip(), 0)
         if low > high:
             raise ValueError(f"Range low ({low}) must be <= high ({high})")
-        return [RangeTerm(low=low, high=high)]
+        return [cls.candidate(RangeTerm(low=low, high=high))]
 
 
 # ---------------------------------------------------------------------------
@@ -491,8 +833,8 @@ class FloatSpec(TypeSpec):
     rank = 1
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        return [FloatTerm(value=float(value), width=4)]
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        return [cls.candidate(FloatTerm(value=float(value), width=4))]
 
 
 class DoubleSpec(TypeSpec):
@@ -505,8 +847,8 @@ class DoubleSpec(TypeSpec):
     rank = 2
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        return [FloatTerm(value=float(value), width=8)]
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        return [cls.candidate(FloatTerm(value=float(value), width=8))]
 
 
 # ---------------------------------------------------------------------------
@@ -524,16 +866,19 @@ class MagicSpec(TypeSpec):
     rank = 10000
 
     @classmethod
-    def parse(cls, value: str) -> list[SearchTerm]:
-        terms: list[SearchTerm] = []
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        candidates: list[SearchCandidate] = []
         for spec in Types:
             if spec is cls or spec.rank >= 5:
                 continue
             try:
-                terms.extend(spec.parse(value))
+                candidates.extend(spec.parse(value))
+            except ValueError:
+                # "this input is not my type" -- the intended control flow.
+                continue
             except Exception:
-                pass
-        return terms
+                logger.exception("%s failed to parse %r", spec.__name__, value)
+        return candidates
 
 
 # ---------------------------------------------------------------------------
@@ -547,22 +892,3 @@ Types: list[type[TypeSpec]] = sorted(
 AliasToType: dict[str | None, type[TypeSpec]] = {
     alias: t for t in Types for alias in t.aliases
 }
-
-
-def split_text_and_type(t: str) -> tuple[str, type[TypeSpec]]:
-    """Split ``"value,type_alias"`` into ``(value, TypeSpec class)``.
-
-    If no comma is present the type defaults to ``MagicSpec``.
-
-    Raises ``ValueError`` for unknown type aliases.
-    """
-    t = t.rstrip()
-    if "," in t:
-        value, type_alias = t.rsplit(",", 1)
-    else:
-        value, type_alias = t, None
-
-    cls = AliasToType.get(type_alias)
-    if cls is None:
-        raise ValueError(f"Unknown type specifier: {type_alias!r}")
-    return value, cls

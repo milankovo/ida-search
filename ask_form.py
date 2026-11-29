@@ -16,20 +16,23 @@ the ``Alt-Shift-B`` hotkey.  After ``Execute()`` returns 1 (OK), the
 caller extracts the pattern string, endian, and backend bitmask
 using ``get_pattern()``, ``get_endian()``, and ``get_backends_mask()``.
 
-Backend bitmask bit indices are exported as module-level constants:
-``BACKEND_BYTES``, ``BACKEND_INSN``, ``BACKEND_MICRO``,
-``BACKEND_CTREE``, ``BACKEND_PSEUDO``.
-Case sensitivity is controlled by a separate Options group box.
+The backend rows, the checkbox group, and the bitmask are all generated
+from ``backend.BACKENDS``, so a new backend appears in the dialog without
+this module being edited.  Bit indices in the returned mask are positions
+in ``BACKENDS``, which ``backend.selected_backends()`` decodes.
+Case sensitivity and the instruction backend's "Defined code only" switch live
+in a separate Options group box, whose bits are the ``OPT_*`` constants below.
 """
 
 import enum
+import logging
 
 import idaapi
 import parse
-from importlib import reload
 from ir import FloatTerm, NumberTerm, TextTerm
 
-reload(parse)
+
+logger = logging.getLogger("ida-search")
 
 
 def get_reqmat_choices() -> list[tuple[str, int]]:
@@ -80,11 +83,39 @@ class callback_e(enum.IntEnum):
     CB_CANCEL = idaapi.CB_CANCEL
 
 
-BACKEND_BYTES = 0
-BACKEND_INSN = 1
-BACKEND_MICRO = 2
-BACKEND_CTREE = 3
-BACKEND_PSEUDO = 4
+PREVIEW_PATTERN_LIMIT = 32
+
+# Bits of the Options group box, persisted between dialog invocations.
+OPT_CASE = 0x01
+OPT_DEFINED_CODE = 0x02
+OPTIONS_MASK = OPT_CASE | OPT_DEFINED_CODE
+
+
+def database_encodings() -> list[str]:
+    """Every string encoding the current IDB knows about."""
+    return [idaapi.get_encoding_name(i) for i in range(1, idaapi.get_encoding_qty())]
+
+
+def _field_name(spec: parse.BackendSpec) -> str:
+    return f"optBackend{parse.backend_bit(spec)}"
+
+
+def _backend_block(specs: tuple[parse.BackendSpec, ...]) -> str:
+    """Render the 'Search backends' rows of the form template.
+
+    The first row opens the group box and the last one closes it with the
+    checkbox group, so the block only makes sense as a whole.
+    """
+    rows = []
+    for index, spec in enumerate(specs):
+        prefix = "##Search backends##" if index == 0 else ""
+        row = f"<{prefix}{spec.form_label}:{{{_field_name(spec)}}}>"
+        if spec.option_field:
+            row += f" <|> <{spec.option_label}:{{{spec.option_field}}}>"
+        if index == len(specs) - 1:
+            row += "{cBackends}>"
+        rows.append(row)
+    return "\n".join(rows)
 
 
 class binary_search_form(idaapi.Form):
@@ -104,20 +135,45 @@ class binary_search_form(idaapi.Form):
         overview = parse.html_overview()
 
         self._has_hexrays = idaapi.init_hexrays_plugin()
+        self._backends = tuple(
+            spec
+            for spec in parse.BACKENDS
+            if self._has_hexrays or not spec.requires_hexrays
+        )
+
         self._reqmat_choices = get_reqmat_choices()
         self._reqmat_values = [value for _, value in self._reqmat_choices]
-        initial_reqmat = default_reqmat() if reqmat is None else reqmat
-        try:
-            initial_reqmat_index = self._reqmat_values.index(initial_reqmat)
-        except ValueError:
-            initial_reqmat_index = 0
         self._cmat_choices = get_cmat_choices()
         self._cmat_values = [value for _, value in self._cmat_choices]
-        initial_cmat = default_cmat() if cmat is None else cmat
-        try:
-            initial_cmat_index = self._cmat_values.index(initial_cmat)
-        except ValueError:
-            initial_cmat_index = 0
+
+        controls = {
+            "txtPattern": F.StringInput(value=default_query),
+            "overview": F.StringLabel(overview, tp=F.FT_HTML_LABEL),
+            "FormChangeCb": F.FormChangeCb(self.OnFormChange),
+            "patterns": F.StringLabel("Patterns:\n"),
+            "cGroup1": F.RadGroupControl(["rLittle", "rBig", "rBoth"]),
+            "cBackends": F.ChkGroupControl(
+                tuple(_field_name(spec) for spec in self._backends),
+                value=self._to_form_mask(backends_mask),
+            ),
+            "cOptions": F.ChkGroupControl(
+                ("chkCase", "chkDefinedCode"), value=options_mask & OPTIONS_MASK
+            ),
+        }
+        if self._has_option("reqmat"):
+            controls["reqmat"] = F.DropdownListControl(
+                items=[label for label, _ in self._reqmat_choices],
+                readonly=True,
+                selval=self._choice_index(
+                    self._reqmat_values, reqmat, default_reqmat()
+                ),
+            )
+        if self._has_option("cmat"):
+            controls["cmat"] = F.DropdownListControl(
+                items=[label for label, _ in self._cmat_choices],
+                readonly=True,
+                selval=self._choice_index(self._cmat_values, cmat, default_cmat()),
+            )
 
         F.__init__(
             self,
@@ -131,70 +187,46 @@ IDA Search
 {{FormChangeCb}}
 <~P~attern:{{txtPattern}}>
 <##Endian##~L~ittle:{{rLittle}}> <~B~ig:{{rBig}}> <B~o~th:{{rBoth}}>{{cGroup1}}>
-<##Search backends##B~y~te search:{{opt0Bytes}}>
-<~I~nstruction operands:{{opt1Insn}}>
-<~M~icrocode:{{opt2Micro}}> <|> <Microcode ~r~eqmat:{{reqmat}}>
-<Ctr~e~e:{{opt3Ctree}}> <|> <Ctree ~m~aturity:{{cmat}}>
-<Pseu~d~ocode text:{{opt4Pseudo}}>{{cBackends}}>
-<##Options##Match ~c~ase:{{chkCase}}>{{cOptions}}>
+{_backend_block(self._backends)}
+<##Options##Match ~c~ase:{{chkCase}}>
+<Defined code o~n~ly:{{chkDefinedCode}}>{{cOptions}}>
 {{overview}}
 {{patterns}}
 """,
-            {
-                "txtPattern": F.StringInput(
-                    value=default_query,
-                ),
-                "overview": F.StringLabel(
-                    overview,
-                    tp=F.FT_HTML_LABEL,
-                ),
-                "FormChangeCb": F.FormChangeCb(self.OnFormChange),
-                "patterns": F.StringLabel("Patterns:\n"),
-                "cGroup1": F.RadGroupControl(["rLittle", "rBig", "rBoth"]),
-                "reqmat": F.DropdownListControl(
-                    items=[label for label, _ in self._reqmat_choices],
-                    readonly=True,
-                    selval=initial_reqmat_index,
-                ),
-                "cmat": F.DropdownListControl(
-                    items=[label for label, _ in self._cmat_choices],
-                    readonly=True,
-                    selval=initial_cmat_index,
-                ),
-                # "pattern_type": F.DropdownListControl(
-                #     items=[
-                #         f"{p.name} ({', '.join([a for a in p.aliases if a])})"
-                #         for p in parse.Types
-                #     ],
-                #     readonly=True,
-                # ),
-                "cBackends": F.ChkGroupControl(
-                    ("opt0Bytes", "opt1Insn", "opt2Micro", "opt3Ctree", "opt4Pseudo"),
-                    value=backends_mask & 0x1F,
-                ),
-                "cOptions": F.ChkGroupControl(
-                    ("chkCase",),
-                    value=options_mask & 0x01,
-                ),
-            },
+            controls,
+        )
+
+    # -- Backend selection -------------------------------------------------
+
+    def _has_option(self, field: str) -> bool:
+        return any(spec.option_field == field for spec in self._backends)
+
+    @staticmethod
+    def _choice_index(values: list[int], wanted: int | None, fallback: int) -> int:
+        try:
+            return values.index(fallback if wanted is None else wanted)
+        except ValueError:
+            return 0
+
+    def _to_form_mask(self, mask: int) -> int:
+        """Translate registry bit positions into checkbox positions."""
+        return sum(
+            1 << position
+            for position, spec in enumerate(self._backends)
+            if mask & (1 << parse.backend_bit(spec))
         )
 
     def OnFormChange(self, fid):
         try:
             if fid == idaapi.CB_INIT:
-                if not self._has_hexrays:
-                    self.ShowField(self.opt2Micro, False)
-                    self.ShowField(self.reqmat, False)
-                    self.ShowField(self.opt3Ctree, False)
-                    self.ShowField(self.cmat, False)
-                    self.ShowField(self.opt4Pseudo, False)
                 self.refresh()
             elif fid == self.txtPattern.id:
                 self.refresh()
             elif fid in (self.rLittle.id, self.rBig.id, self.rBoth.id):
                 self.refresh()
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.exception("search form callback failed for field %s", fid)
+            self.SetControlValue(self.patterns, f"Preview unavailable: {exc}")
         return 1
 
     def refresh(self):
@@ -202,78 +234,90 @@ IDA Search
         cg = self.GetControlValue(self.cGroup1)
         endian = ["little", "big", "both"][cg]
 
-        encodings = []
-        for i in range(1, idaapi.get_encoding_qty()):
-            encodings.append(idaapi.get_encoding_name(i))
-
         try:
-            f = parse.PatternLocator.from_string(s, encodings=encodings, endian=endian)
-            terms = f.to_ir()
+            f = parse.PatternLocator.from_string(
+                s, encodings=database_encodings(), endian=endian
+            )
+            candidates = f.to_candidates()
             patterns = f.to_pattern()
-            lines = []
+            lines = [
+                "Pipeline:",
+                f"  Source: {f.type_spec.name}",
+            ]
+            if f.transforms:
+                lines.append(
+                    "  Transforms: "
+                    + " -> ".join(transform.name for transform in f.transforms)
+                )
+            else:
+                lines.append("  Transforms: none")
+            lines.append(f"  Generated patterns: {len(patterns)}")
+            lines.append("")
             if len(patterns) == 1:
                 lines.append("Pattern:")
             else:
                 lines.append("Patterns:")
-            lines.extend([str(p) for p in patterns])
+            lines.extend(str(pattern) for pattern in patterns[:PREVIEW_PATTERN_LIMIT])
+            if len(patterns) > PREVIEW_PATTERN_LIMIT:
+                lines.append(
+                    f"... {len(patterns) - PREVIEW_PATTERN_LIMIT} more patterns"
+                )
 
             lines.append("")
             lines.append("Backend applicability:")
-            lines.append("  Byte search: yes")
-            lines.append(
-                f"  Insn operand: {'yes' if f.to_operand_query() is not None else 'N/A'}"
-            )
-            if self._has_hexrays:
-                lines.append(
-                    f"  Microcode: {'yes' if f.to_microcode_query() is not None else 'N/A'}"
-                )
-                lines.append(
-                    f"  CTree: {'yes' if f.to_ctree_query() is not None else 'N/A'}"
-                )
-                lines.append(
-                    f"  Pseudocode: {'yes' if f.to_pseudocode_query() is not None else 'N/A'}"
-                )
+            for spec in self._backends:
+                usable = "yes" if f.query_for(spec) is not None else "N/A"
+                lines.append(f"  {spec.label}: {usable}")
 
             msg = "\n".join(lines)
-            self.enable_ok(True)
 
             endian_applicable = any(
-                isinstance(term, (NumberTerm, FloatTerm))
-                or (isinstance(term, TextTerm) and term.encoding == "unicode")
-                for term in terms
+                isinstance(candidate.term, (NumberTerm, FloatTerm))
+                or (
+                    isinstance(candidate.term, TextTerm)
+                    and candidate.term.encoding == "unicode"
+                )
+                for candidate in candidates
             )
             self.ShowField(self.cGroup1, endian_applicable)
 
         except Exception as e:
-            self.enable_ok(False)
             msg = f"Error: {e}"
 
         self.SetControlValue(self.patterns, msg)
 
-    def enable_ok(self, enable: bool):
-        pass
-
     def get_case_sensitive(self) -> bool:
         """Return whether 'Match case' is checked after Execute()."""
-        return bool(self.cOptions.value & 1)
+        return bool(self.cOptions.value & OPT_CASE)
+
+    def get_defined_code_only(self) -> bool:
+        """Return whether 'Defined code only' is checked after Execute()."""
+        return bool(self.cOptions.value & OPT_DEFINED_CODE)
 
     def get_options_mask(self) -> int:
         """Return the options checkbox bitmask after Execute()."""
-        return self.cOptions.value & 0x01
+        return self.cOptions.value & OPTIONS_MASK
 
     def get_backends_mask(self) -> int:
-        """Return the backend checkbox bitmask (bits 0-4) after Execute()."""
-        return self.cBackends.value & 0x1F
+        """Return the selection as bit positions in ``backend.BACKENDS``."""
+        checked = self.cBackends.value
+        return sum(
+            1 << parse.backend_bit(spec)
+            for position, spec in enumerate(self._backends)
+            if checked & (1 << position)
+        )
 
     def get_reqmat(self) -> int:
         """Return the selected Hex-Rays maturity level for microcode search."""
-        index = self.reqmat.value
-        return self._reqmat_values[index]
+        if not self._has_option("reqmat"):
+            return default_reqmat()
+        return self._reqmat_values[self.reqmat.value]
 
     def get_cmat(self) -> int:
         """Return the selected Hex-Rays maturity level for ctree search."""
-        index = self.cmat.value
-        return self._cmat_values[index]
+        if not self._has_option("cmat"):
+            return default_cmat()
+        return self._cmat_values[self.cmat.value]
 
     def get_endian(self) -> str:
         return ["little", "big", "both"][self.cGroup1.value]
@@ -289,16 +333,16 @@ IDA Search
         if execute:
             ok = f.Execute()
         else:
-            logger = __import__("logging").getLogger("ida-search")
             logger.info(args[0])
             logger.info(args[1:])
             ok = 0
         if ok == 1:
-            value = f.txtPattern.value
-            backends = f.get_backends_mask()
-            endian = f.get_endian()
-            logger = __import__("logging").getLogger("ida-search")
-            logger.info("value=%s, backends=%#07b, endian=%s", value, backends, endian)
+            logger.info(
+                "value=%s, backends=%#07b, endian=%s",
+                f.txtPattern.value,
+                f.get_backends_mask(),
+                f.get_endian(),
+            )
         f.Free()
 
 
