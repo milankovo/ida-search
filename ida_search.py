@@ -31,8 +31,7 @@ from pathlib import Path
 
 import idaapi
 
-from idasearch import parse
-from idasearch import ask_form
+from idasearch import ask_form, parse
 from idasearch.combine import (
     CombinedGroup,
     GroupKey,

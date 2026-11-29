@@ -33,10 +33,10 @@ import enum
 import logging
 
 import idaapi
+
 from . import parse
 from .combine import CombineOp, ResultSet
 from .ir import FloatTerm, NumberTerm, TextTerm
-
 
 logger = logging.getLogger("ida-search")
 
@@ -224,11 +224,7 @@ IDA Search
 
     def OnFormChange(self, fid):
         try:
-            if fid == idaapi.CB_INIT:
-                self.refresh()
-            elif fid == self.txtPattern.id:
-                self.refresh()
-            elif fid in (self.rLittle.id, self.rBig.id, self.rBoth.id):
+            if fid == idaapi.CB_INIT or fid == self.txtPattern.id or fid in (self.rLittle.id, self.rBig.id, self.rBoth.id):
                 self.refresh()
         except Exception as exc:
             logger.exception("search form callback failed for field %s", fid)

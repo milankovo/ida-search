@@ -4,21 +4,20 @@ from __future__ import annotations
 
 import math
 import os
+import re
 import typing
 from dataclasses import dataclass
-from datetime import date, datetime, time, timedelta, timezone, tzinfo
+from datetime import UTC, date, datetime, time, timedelta, tzinfo
 from pathlib import Path
-import re
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .ir import FloatRangeTerm, FloatTerm, NumberTerm, RangeTerm, SearchTerm
 
-
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
-_FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=timezone.utc)
-_DOTNET_EPOCH = datetime(1, 1, 1, tzinfo=timezone.utc)
-_OLE_EPOCH = datetime(1899, 12, 30, tzinfo=timezone.utc)
+_UNIX_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_FILETIME_EPOCH = datetime(1601, 1, 1, tzinfo=UTC)
+_DOTNET_EPOCH = datetime(1, 1, 1, tzinfo=UTC)
+_OLE_EPOCH = datetime(1899, 12, 30, tzinfo=UTC)
 
 
 class TemporalFormatError(ValueError):
@@ -69,7 +68,7 @@ def system_local_timezone() -> tzinfo:
         except ZoneInfoNotFoundError:
             continue
 
-    return datetime.now().astimezone().tzinfo or timezone.utc
+    return datetime.now().astimezone().tzinfo or UTC
 
 
 def _timezone_label(value: tzinfo) -> str:
@@ -114,8 +113,8 @@ def _interpret_naive(
 ) -> list[TemporalSpan]:
     return [
         TemporalSpan(
-            low.replace(tzinfo=timezone.utc),
-            high.replace(tzinfo=timezone.utc),
+            low.replace(tzinfo=UTC),
+            high.replace(tzinfo=UTC),
             "UTC interpretation",
             is_range,
             high_exclusive,
@@ -190,13 +189,13 @@ def parse_temporal_spans(
         ]
 
     for span in spans:
-        if span.low.astimezone(timezone.utc) > span.high.astimezone(timezone.utc):
+        if span.low.astimezone(UTC) > span.high.astimezone(UTC):
             raise ValueError("Timestamp range start must be <= end")
     return spans
 
 
 def _as_utc(value: datetime) -> datetime:
-    return value.astimezone(timezone.utc)
+    return value.astimezone(UTC)
 
 
 def _delta_microseconds(value: datetime, epoch: datetime) -> int:

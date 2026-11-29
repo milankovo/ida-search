@@ -38,20 +38,19 @@ import functools
 import logging
 import struct
 import typing
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 
-from contextlib import contextmanager
-
 from . import hexrays_compat
 from .ir import (
-    SearchTerm,
-    NumberTerm,
-    TextTerm,
     BytesTerm,
-    FloatTerm,
-    RangeTerm,
     FloatRangeTerm,
+    FloatTerm,
+    NumberTerm,
+    RangeTerm,
+    SearchTerm,
+    TextTerm,
 )
 from .model import (
     SearchBackend,
@@ -61,7 +60,6 @@ from .model import (
     TermSet,
 )
 from .range_patterns import float_range_patterns, integer_range_patterns
-
 
 logger = logging.getLogger("ida-search")
 
@@ -675,7 +673,7 @@ class FunctionContext:
     of them asked for it.
     """
 
-    __slots__ = ("ea", "options", "_mba", "_cfunc")
+    __slots__ = ("_cfunc", "_mba", "ea", "options")
 
     _UNSET = object()
 
@@ -730,7 +728,7 @@ class FunctionVisitor(typing.Protocol):
         ...
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _maturity_hook_class():
     """Build the ``Hexrays_Hooks`` subclass once, on first use inside IDA."""
     import idaapi
@@ -834,7 +832,7 @@ class MicrocodeBackend:
                 return None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _mop_visitor_class():
     """Build the ``mop_visitor_t`` subclass once, on first use inside IDA."""
     import idaapi
@@ -976,7 +974,7 @@ class CTreeBackend:
                 return None
 
 
-@functools.lru_cache(maxsize=None)
+@functools.cache
 def _ctree_visitor_class():
     """Build the ``ctree_parentee_t`` subclass once, on first use inside IDA."""
     import idaapi

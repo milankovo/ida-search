@@ -42,6 +42,7 @@ from idasearch.frontend import (
     SignedQuadSpec,
     UnsignedQuadSpec,
     RangeSpec,
+    IdcSpec,
 )
 from idasearch.backend import ByteSearchBackend, Endian
 from idasearch.parse import PatternLocator
@@ -382,6 +383,85 @@ class TestRangeSpec:
     def test_alias_registered(self):
         assert AliasToType["range"] is RangeSpec
         assert AliasToType["r"] is RangeSpec
+
+
+class TestIdcSpec:
+    """The IDC evaluator turns constants and symbols into numbers."""
+
+    def test_constant_resolves_as_dword(self, ida):
+        ida.idc_values["EXCEPTION_PRIV_INSTRUCTION"] = 0xC0000096
+        term = only_term(IdcSpec.parse("EXCEPTION_PRIV_INSTRUCTION"))
+        assert isinstance(term, NumberTerm)
+        assert term.value == 0xC0000096
+        assert term.width == 4
+        assert term.signed is False
+
+    def test_address_resolves_as_quadword(self, ida):
+        ida.idc_values["another_exception_handler"] = 0x1400600D8
+        term = only_term(IdcSpec.parse("another_exception_handler"))
+        assert term.value == 0x1400600D8
+        assert term.width == 8
+
+    def test_meaning_carries_the_symbol_name(self, ida):
+        ida.idc_values["EXCEPTION_SINGLE_STEP"] = 0x80000004
+        [candidate] = IdcSpec.parse("EXCEPTION_SINGLE_STEP")
+        assert candidate.meaning.type_id == "idc"
+        assert candidate.meaning.variant == "EXCEPTION_SINGLE_STEP"
+        assert candidate.meaning.display().startswith(
+            "IDC Symbol — EXCEPTION_SINGLE_STEP"
+        )
+
+    def test_undefined_symbol_is_not_my_type(self, ida):
+        with pytest.raises(ValueError, match="pair"):
+            IdcSpec.parse("pair")
+
+    def test_non_identifier_is_rejected_before_evaluating(self, ida):
+        with pytest.raises(ValueError, match="Not an IDC identifier"):
+            IdcSpec.parse("patch_byte(0x401000, 0x90)")
+        assert ida.idc_evaluations == []
+
+    def test_magic_picks_up_idc_constants(self, ida):
+        ida.idc_values["EXCEPTION_PRIV_INSTRUCTION"] = 0xC0000096
+        candidates = MagicSpec.parse("EXCEPTION_PRIV_INSTRUCTION")
+        values = {
+            candidate.term.value
+            for candidate in candidates
+            if isinstance(candidate.term, NumberTerm)
+        }
+        assert 0xC0000096 in values
+
+    def test_magic_ignores_undefined_names(self, ida):
+        candidates = MagicSpec.parse("pair")
+        assert not any(candidate.meaning.type_id == "idc" for candidate in candidates)
+
+    def test_negative_value_wraps_to_its_stored_bytes(self, ida):
+        ida.idc_values["BADADDR"] = -1
+        term = only_term(IdcSpec.parse("BADADDR"))
+        assert term.value == 0xFFFFFFFFFFFFFFFF
+        assert term.width == 8
+
+    def test_negative_value_takes_a_32_bit_address_width(self, ida):
+        ida.is_64bit = False
+        ida.idc_values["BADADDR"] = -1
+        term = only_term(IdcSpec.parse("BADADDR"))
+        assert term.value == 0xFFFFFFFF
+        assert term.width == 4
+
+    def test_string_result_is_not_my_type(self, ida):
+        ida.idc_values["get_idb_path"] = "C:\\work\\sample.i64"
+        with pytest.raises(ValueError, match="does not resolve to an integer"):
+            IdcSpec.parse("get_idb_path")
+
+    def test_alias_registered(self):
+        assert AliasToType["idc"] is IdcSpec
+
+    def test_explicit_suffix_produces_a_byte_pattern(self, ida):
+        ida.idc_values["EXCEPTION_PRIV_INSTRUCTION"] = 0xC0000096
+        loc = PatternLocator.from_string(
+            "EXCEPTION_PRIV_INSTRUCTION,idc", endian="little"
+        )
+        patterns = loc.to_pattern()
+        assert any(pattern.data == b"\x96\x00\x00\xc0" for pattern in patterns)
 
 
 class TestMagicSpec:

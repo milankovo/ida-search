@@ -27,6 +27,7 @@ hcli plugin install ida-search
 | `6B29FC40-CA47-1067-B31D-00DD010662DA` | GUID in Windows and RFC 4122 byte layouts |
 | `192.0.2.42` | Packed and textual IPv4 forms through Magic |
 | `2024-03-31..2024-03-31,timestamp` | A full day in common timestamp formats |
+| `EXCEPTION_PRIV_INSTRUCTION,idc` | The value IDA's IDC namespace gives that symbol |
 | `hello,u|b64` | UTF-8/16/32 text encoded as Base64 |
 | `hello` | All types (auto-detect) |
 
@@ -244,6 +245,44 @@ does not search ranges.
 | `f`, `f32`, `float` | Float | 4 |
 | `lf`, `f64`, `double` | Double | 8 |
 
+### IDC Symbols
+
+| Alias | Name | Description |
+|---|---|---|
+| `idc` | IDC Symbol | Resolves a single IDC constant or symbol to its value |
+
+`idc.eval_idc` knows two useful kinds of names: IDC constants such as
+`EXCEPTION_PRIV_INSTRUCTION`, and database names such as
+`another_exception_handler`, which resolves to the address the name denotes.
+Both search as numbers, so the semantic backends find them wherever the value
+is used while the byte backend looks for its packed bytes.
+
+```
+EXCEPTION_PRIV_INSTRUCTION,idc  -> 0xC0000096
+EXCEPTION_SINGLE_STEP,idc       -> 0x80000004
+another_exception_handler,idc   -> 0x1400600D8
+```
+
+Values that need more than 32 bits search as quadwords, everything else as
+dwords, and the width is reported in the Match column. Negative results such
+as `BADADDR` take the database's address width and search as their unsigned
+two's complement: `FF FF FF FF FF FF FF FF` in a 64-bit IDB, `FF FF FF FF` in
+a 32-bit one.
+
+Only a bare identifier is evaluated. IDC executes arbitrary expressions,
+including function calls with side effects, so anything else --
+`patch_byte(0x401000, 0x90)`, say -- is rejected before IDC sees it. Names
+IDC does not know raise a parse error instead of silently searching nothing.
+
+Resolution goes through `ida_expr.eval_idc_expr`, the call `idc.eval_idc`
+wraps. `eval_idc` refuses any result that comes back as a 64-bit value, which
+on a 32-bit database is every constant above `0x7FFFFFFF` -- NTSTATUS codes
+included.
+
+Because `idc` has rank 4, Magic also tries it for every input, which means a
+bare `EXCEPTION_PRIV_INSTRUCTION` finds both the constant and the literal
+text. `,idc` is exact and searches only the resolved value.
+
 ### Magic (Auto-Detect)
 
 When no type specifier is given (no trailing `,alias`), the plugin tries all types with rank < 5 and unions the results.
@@ -449,8 +488,8 @@ pytest
 ```
 
 The suite runs outside IDA. `tests/fake_ida.py` installs stand-ins for
-`idaapi`, `ida_bytes`, `ida_segment` and `idautils` before anything imports
-them, so the IDA-facing half of the plugin is exercised too. The fake is not a
+`idaapi`, `ida_bytes`, `ida_segment`, `idautils` and `ida_expr` before anything
+imports them, so the IDA-facing half of the plugin is exercised too. The fake is not a
 mock recorder: `bin_search` does real masked matching over a scripted byte
 image, and the Hex-Rays visitors walk `FakeFunction` records describing what
 the decompiler would have returned. Tests take the `ida` fixture to get a fresh
@@ -471,7 +510,9 @@ database.
 | `test_hexrays_compat.py` | The private-SWIG-attribute accessors |
 | `test_temporal.py`, `test_formats.py`, `test_ranges.py`, `test_transforms.py` | Timestamps, forensic formats, interval masks, transform pipelines |
 
-## 0.3.0 API break
+## History
+
+### 0.3.0 API break
 
 Version 0.3.0 intentionally replaces the untyped tuple/term pipeline:
 
@@ -485,11 +526,16 @@ Version 0.3.0 intentionally replaces the untyped tuple/term pipeline:
   `hit.display_meanings()`, `hit.detail`, `hit.length`, and
   `hit.line_number`.
 
-## 0.4.0 forensic formats
+### 0.4.0 forensic formats
 
 Version 0.4.0 adds strict network sources, broad timestamp conversion,
 compressed raw timestamp ranges, and post-representation transform pipelines.
 Existing untransformed 0.3 queries retain their behavior.
+
+### Latest addition: IDC constants
+
+The `idc` input type resolves a bare IDC constant or database symbol to its
+value, which can then be searched across the available backends.
 
 ## License
 

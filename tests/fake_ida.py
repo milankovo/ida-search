@@ -24,7 +24,6 @@ import sys
 import types
 from dataclasses import dataclass, field
 
-
 BADADDR = 0xFFFFFFFFFFFFFFFF
 
 BIN_SEARCH_FORWARD = 0x01
@@ -145,7 +144,7 @@ class FakeExpr:
         obj_ea: int | None = None,
         string: str | None = None,
         fpc: float | None = None,
-        parent: "FakeExpr | None" = None,
+        parent: FakeExpr | None = None,
     ):
         self.op = op
         self.ea = ea
@@ -175,7 +174,7 @@ class FakeCInsn:
         *,
         ea: int = BADADDR,
         cases=(),
-        parent: "FakeCInsn | None" = None,
+        parent: FakeCInsn | None = None,
     ):
         self.op = op
         self.ea = ea
@@ -248,6 +247,7 @@ class Database:
     base_ea: int = 0x400000
     image: bytes = b""
     big_endian: bool = False
+    is_64bit: bool = True
     has_hexrays: bool = True
     encodings: list[str] = field(default_factory=lambda: ["UTF-8", "UTF-16LE"])
     # Everything ``decode_insn`` can decode, whether or not IDA defined it.
@@ -259,6 +259,9 @@ class Database:
     item_sizes: dict[int, int] = field(default_factory=dict)
     functions: list[FakeFunction] = field(default_factory=list)
     names: dict[int, str] = field(default_factory=dict)
+    # What the IDC evaluator resolves, mirroring IDC constants and symbols.
+    idc_values: dict[str, int | str] = field(default_factory=dict)
+    idc_evaluations: list[str] = field(default_factory=list)
     # Either ``(start, end)`` or ``(start, end, name)``.
     segments: list[tuple] | None = None
 
@@ -413,6 +416,10 @@ def inf_is_be():
     return CURRENT.big_endian
 
 
+def inf_is_64bit():
+    return CURRENT.is_64bit
+
+
 def show_wait_box(message):
     CURRENT.wait_boxes.append(message)
 
@@ -482,6 +489,38 @@ def get_highlight(widget, flags):
 
 def read_range_selection(widget):
     return False, BADADDR, BADADDR
+
+
+VT_LONG = 2
+VT_STR = 7
+VT_INT64 = 9
+
+
+class idc_value_t:
+    """The value ``eval_idc_expr`` fills in, reduced to what the plugin reads."""
+
+    def __init__(self):
+        self.vtype = VT_LONG
+        self.num = 0
+
+
+def eval_idc_expr(value, ea, expr):
+    """Resolve ``expr`` from ``idc_values``, reporting errors the IDC way.
+
+    A value that does not fit a signed 32-bit long comes back as 64-bit, as
+    it does on a 32-bit database.
+    """
+    CURRENT.idc_evaluations.append(expr)
+    if expr not in CURRENT.idc_values:
+        return f"1: Variable '{expr}' is undefined"
+
+    resolved = CURRENT.idc_values[expr]
+    if isinstance(resolved, str):
+        value.vtype = VT_STR
+        return None
+    value.vtype = VT_INT64 if resolved.bit_length() > 31 else VT_LONG
+    value.num = resolved
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -638,7 +677,7 @@ def decompile(ea):
     if func.decompile_fails:
         raise RuntimeError(f"decompilation failed at {ea:#x}")
     cfunc = _Cfunc(func)
-    for hook in list(_HOOKS):
+    for hook in _HOOKS:
         for maturity in func.reached_maturities:
             hook.maturity(cfunc, maturity)
     return cfunc
@@ -915,5 +954,15 @@ def install() -> None:
             "get_next_seg": _get_next_seg,
             "getseg": _getseg,
             "get_segm_name": _get_segm_name,
+        },
+    )
+    sys.modules["ida_expr"] = _make_module(
+        "ida_expr",
+        {
+            "idc_value_t": idc_value_t,
+            "eval_idc_expr": eval_idc_expr,
+            "VT_LONG": VT_LONG,
+            "VT_STR": VT_STR,
+            "VT_INT64": VT_INT64,
         },
     )

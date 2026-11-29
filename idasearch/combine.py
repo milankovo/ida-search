@@ -20,7 +20,6 @@ from enum import Enum
 
 from .model import SearchHit
 
-
 MAX_SETS = 32
 
 

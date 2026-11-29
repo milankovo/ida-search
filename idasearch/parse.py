@@ -19,34 +19,16 @@ from __future__ import annotations
 import typing
 from itertools import groupby
 
-from .ir import (
-    SearchTerm,
-    NumberTerm,
-    TextTerm,
-    BytesTerm,
-    FloatTerm,
-    RangeTerm,
-    FloatRangeTerm,
-)
-from .model import SearchBackend, SearchCandidate, TermSet
-from .frontend import (
-    TypeSpec,
-    Types,
-    AliasToType,
-    PatternCategory,
-    UnicodeSpec,
-    MagicSpec,
-)
 from .backend import (
     BACKENDS,
     BackendOptions,
     BackendSpec,
+    ByteSearchBackend,
     Endian,
     Pattern,
     Progress,
     QueryKind,
     ResultView,
-    ByteSearchBackend,
     SearchRun,
     SearchScope,
     backend_bit,
@@ -56,8 +38,25 @@ from .backend import (
     search_byte_patterns,
     selected_backends,
 )
+from .frontend import (
+    AliasToType,
+    MagicSpec,
+    PatternCategory,
+    Types,
+    TypeSpec,
+    UnicodeSpec,
+)
+from .ir import (
+    BytesTerm,
+    FloatRangeTerm,
+    FloatTerm,
+    NumberTerm,
+    RangeTerm,
+    SearchTerm,
+    TextTerm,
+)
+from .model import SearchBackend, SearchCandidate, TermSet
 from .transforms import TransformSpec, get_transform, list_transforms
-
 
 __all__ = [
     "PatternLocator",
@@ -153,12 +152,12 @@ class PatternLocator:
     """
 
     __slots__ = (
-        "value",
-        "type_spec",
-        "transforms",
-        "endian",
-        "encodings",
         "case_sensitive",
+        "encodings",
+        "endian",
+        "transforms",
+        "type_spec",
+        "value",
     )
 
     def __init__(

@@ -28,7 +28,7 @@ import logging
 import re
 from enum import IntFlag, auto
 
-from .ir import SearchTerm, NumberTerm, TextTerm, BytesTerm, FloatTerm, RangeTerm
+from .ir import BytesTerm, FloatTerm, NumberTerm, RangeTerm, SearchTerm, TextTerm
 from .model import SearchCandidate, SearchMeaning
 from .temporal import (
     FORMAT_NAMES,
@@ -37,7 +37,6 @@ from .temporal import (
     TimestampFormat,
     build_timestamp_terms,
 )
-
 
 logger = logging.getLogger("ida-search")
 
@@ -56,6 +55,7 @@ class PatternCategory(IntFlag):
     signed = auto()
     unsigned = auto()
     float = auto()
+    symbol = auto()
     magic = auto()
 
 
@@ -726,8 +726,7 @@ class AddressSpec(TypeSpec):
         normalized = value.strip().lower().replace("_", "")
         sign = -1 if normalized.startswith("-") else 1
         magnitude = normalized.lstrip("+-")
-        if magnitude.startswith("0x"):
-            magnitude = magnitude[2:]
+        magnitude = magnitude.removeprefix("0x")
         if not magnitude:
             raise ValueError("Address value is empty")
 
@@ -849,6 +848,95 @@ class DoubleSpec(TypeSpec):
     @classmethod
     def parse(cls, value: str) -> list[SearchCandidate]:
         return [cls.candidate(FloatTerm(value=float(value), width=8))]
+
+
+# ---------------------------------------------------------------------------
+# IDC symbol parser
+# ---------------------------------------------------------------------------
+
+_IDC_IDENTIFIER = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _evaluate_idc(name: str) -> int:
+    """Resolve *name* through the IDC expression evaluator.
+
+    ``idc.eval_idc`` is this same call, but it refuses anything that comes
+    back as a 64-bit value -- which on a 32-bit database is every constant
+    above ``0x7FFFFFFF``, NTSTATUS codes included.
+    """
+    import ida_expr
+    import idaapi
+
+    value = ida_expr.idc_value_t()
+    error = ida_expr.eval_idc_expr(value, idaapi.BADADDR, name)
+    if error:
+        raise ValueError(f"IDC: {error}")
+    if value.vtype not in (ida_expr.VT_LONG, ida_expr.VT_INT64):
+        raise ValueError(f"{name!r} does not resolve to an integer")
+    return int(value.num)
+
+
+def _idc_value_width(value: int) -> int:
+    """The storage width an IDC constant is most likely to occupy.
+
+    Constants and NTSTATUS-style codes fit in a dword, addresses and other
+    wide symbols need a quadword.  Negative values are address-like, so they
+    take the database's address width.
+    """
+    if value < 0:
+        import idaapi
+
+        return 8 if idaapi.inf_is_64bit() else 4
+    return 4 if value.bit_length() <= 32 else 8
+
+
+class IdcSpec(TypeSpec):
+    """Resolves a single IDC constant or symbol to its value.
+
+    IDC evaluates arbitrary expressions, including function calls with side
+    effects, so this parser only accepts a bare identifier.  Anything IDC
+    does not know -- or that evaluates to something other than an integer --
+    reports "not my type" and lets the other parsers try.
+
+    Examples::
+
+        EXCEPTION_PRIV_INSTRUCTION,idc  -> 0xC0000096 as a dword
+        another_exception_handler,idc  -> the address the name denotes
+    """
+
+    aliases = ["idc"]
+    name = "IDC Symbol"
+    description = (
+        "resolves a single IDC constant or symbol, for example "
+        "EXCEPTION_PRIV_INSTRUCTION. Address-valued symbols search as "
+        "quadwords, constants as dwords."
+    )
+    category = PatternCategory.symbol
+    rank = 4
+
+    @classmethod
+    def parse(cls, value: str) -> list[SearchCandidate]:
+        name = value.strip()
+        if not _IDC_IDENTIFIER.match(name):
+            raise ValueError(f"Not an IDC identifier: {value!r}")
+
+        try:
+            resolved = _evaluate_idc(name)
+        except ImportError as exc:
+            raise ValueError("IDC is only available inside IDA") from exc
+
+        # IDC reports ``BADADDR`` and other negative results as -1; the value
+        # stored in the database is its unsigned two's complement.
+        width = _idc_value_width(resolved)
+        if resolved < 0:
+            resolved &= (1 << (width * 8)) - 1
+
+        return [
+            cls.candidate(
+                NumberTerm(value=resolved, width=width, signed=False),
+                variant=name,
+            )
+        ]
 
 
 # ---------------------------------------------------------------------------
