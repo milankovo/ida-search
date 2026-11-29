@@ -532,10 +532,10 @@ Version 0.4.0 adds strict network sources, broad timestamp conversion,
 compressed raw timestamp ranges, and post-representation transform pipelines.
 Existing untransformed 0.3 queries retain their behavior.
 
-### Latest addition: IDC constants
+### 0.5.0 IDC constants
 
-The `idc` input type resolves a bare IDC constant or database symbol to its
-value, which can then be searched across the available backends.
+Version 0.5.0 adds the `idc` input type, resolving a bare IDC constant or
+database symbol to its value for searching across the available backends.
 
 ## License
 
