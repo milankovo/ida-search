@@ -322,6 +322,36 @@ Transformed output is always matched exactly. Transforms that legitimately
 have case variants, such as percent-encoded or hexadecimal text, emit those
 variants explicitly.
 
+## Combining Results
+
+A single search answers "where does A occur".  Combining answers the
+follow-up: "which functions contain both A and B".
+
+1. Search for the first constant.
+2. Search for the second one.
+3. Press **Alt-Shift-C**, tick the two searches, and pick how to combine them.
+
+Every search is recorded as it runs, so nothing has to be prepared in advance.
+The picker lists the last 32 searches as `#1 0x1234,u32 [Byte search] (57 hits)`;
+running several backends at once records one set per backend.  The list is
+emptied by **Search > forget search results**, and in any case when the
+database is closed.
+
+Hits are grouped by the function containing them.  Hits that no function
+contains -- constants in `.rdata`, for instance -- are grouped by their
+segment instead and shown as `(.rdata)`, so data references still take part.
+
+| Operation | Keeps a function when it appears |
+|---|---|
+| In all sets | in every ticked search (the intersection) |
+| In any set | in at least one of them |
+| In the first set only | in the first ticked search and in none of the others |
+| In exactly one set | in precisely one of them |
+
+The result window has one row per function, with a hit count per search and a
+total.  Opening a row lists that function's hits, each labelled with the
+search that found it.
+
 ## Keyboard Shortcuts
 
 | Shortcut | Action |
@@ -330,6 +360,7 @@ variants explicitly.
 | **Alt-Shift-B** | Advanced search (form with backend checkboxes and search options) |
 | **Ctrl-B** | Find next occurrence |
 | **Ctrl-Shift-B** | Find previous occurrence |
+| **Alt-Shift-C** | Combine the results of earlier searches |
 
 ## Selection Behavior
 
@@ -376,8 +407,14 @@ float found in the database matches what the user typed.
 | `backend.py` | The `BACKENDS` registry, byte-pattern emission, and IDA search execution |
 | `hexrays_compat.py` | Every read of a private Hex-Rays SWIG attribute, in one place |
 | `parse.py` | Orchestration layer (`PatternLocator`) and public API re-exports |
+| `combine.py` | Recorded result sets (`ResultRegistry`) and the grouping and set operations behind Alt-Shift-C |
 | `plugin.py` | IDA plugin integration: actions, choosers, keybindings |
 | `ask_form.py` | IDA Form UI with live preview and backend checkboxes |
+
+`plugin.py` returns `PLUGIN_KEEP` and deliberately does not set `PLUGIN_FIX`,
+so the plugin is loaded and unloaded together with the database. Recorded
+search results therefore cannot outlive the IDB they came from, and nothing
+has to tag them with the database they belong to.
 
 ### Adding a new input type
 
@@ -423,7 +460,8 @@ database.
 | `test_registry.py` | `BACKENDS` invariants, selection masks, `run_searches` |
 | `test_execution.py` | Byte and instruction-operand search against the fake IDB |
 | `test_sweep.py` | Shared decompilation, cancellation, failure accounting |
-| `test_dispatch.py` | Choosers, action handlers, and the advanced search form |
+| `test_dispatch.py` | Choosers, action handlers, and the search and combine forms |
+| `test_combine.py` | The result registry, function/segment grouping, and the set operations |
 | `test_hexrays_compat.py` | The private-SWIG-attribute accessors |
 | `test_temporal.py`, `test_formats.py`, `test_ranges.py`, `test_transforms.py` | Timestamps, forensic formats, interval masks, transform pipelines |
 

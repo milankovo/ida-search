@@ -1,5 +1,5 @@
 """
-IDA Form UI for the advanced search dialog.
+IDA Form UI for the search dialogs.
 
 Provides ``binary_search_form`` -- a modal ``idaapi.Form`` with:
 
@@ -22,6 +22,11 @@ this module being edited.  Bit indices in the returned mask are positions
 in ``BACKENDS``, which ``backend.selected_backends()`` decodes.
 Case sensitivity and the instruction backend's "Defined code only" switch live
 in a separate Options group box, whose bits are the ``OPT_*`` constants below.
+
+``combine_results_form`` is the second dialog: it lists the searches recorded
+so far and asks which of them to combine, and how.  Its checkbox rows are
+generated from the recorded sets the same way the backend rows are generated
+from ``backend.BACKENDS``.
 """
 
 import enum
@@ -29,6 +34,7 @@ import logging
 
 import idaapi
 import parse
+from combine import CombineOp, ResultSet
 from ir import FloatTerm, NumberTerm, TextTerm
 
 
@@ -344,6 +350,115 @@ IDA Search
                 f.get_endian(),
             )
         f.Free()
+
+
+COMBINE_OPERATIONS = (
+    CombineOp.ALL,
+    CombineOp.ANY,
+    CombineOp.FIRST_ONLY,
+    CombineOp.EXACTLY_ONE,
+)
+
+COMBINE_LABEL_LIMIT = 72
+
+# Characters that mean something to the Form template language.  A recorded
+# query is arbitrary user text and may well contain braces or colons.
+_FORM_UNSAFE = str.maketrans({character: " " for character in "<>{}#:"})
+
+
+def _form_safe(text: str, limit: int = COMBINE_LABEL_LIMIT) -> str:
+    """Make *text* usable as a Form row label."""
+    cleaned = " ".join(text.translate(_FORM_UNSAFE).split())
+    if len(cleaned) > limit:
+        cleaned = cleaned[: limit - 3] + "..."
+    return cleaned
+
+
+def _set_field_name(position: int) -> str:
+    return f"optSet{position}"
+
+
+def _operation_field_name(op: CombineOp) -> str:
+    return "r" + op.name.title().replace("_", "")
+
+
+def _set_block(sets: tuple[ResultSet, ...]) -> str:
+    """Render the 'Result sets' checkbox rows of the combine template."""
+    rows = []
+    for position, result in enumerate(sets):
+        prefix = "##Result sets##" if position == 0 else ""
+        row = f"<{prefix}{_form_safe(result.label)}:{{{_set_field_name(position)}}}>"
+        if position == len(sets) - 1:
+            row += "{cSets}>"
+        rows.append(row)
+    return "\n".join(rows)
+
+
+def _operation_block() -> str:
+    rows = []
+    for position, op in enumerate(COMBINE_OPERATIONS):
+        prefix = "##Keep groups##" if position == 0 else ""
+        row = f"<{prefix}{_form_safe(op.label)}:{{{_operation_field_name(op)}}}>"
+        if position == len(COMBINE_OPERATIONS) - 1:
+            row += "{cOperation}>"
+        rows.append(row)
+    return "\n".join(rows)
+
+
+class combine_results_form(idaapi.Form):
+    """Pick which recorded searches to combine, and how to combine them.
+
+    Opened by ``combine_ah_t`` in ``plugin.py`` via ``Alt-Shift-C``.  After
+    ``Execute()`` returns 1, ``get_selected_sets()`` and ``get_operation()``
+    say what to do.
+    """
+
+    def __init__(self, sets: tuple[ResultSet, ...]):
+        F = idaapi.Form
+
+        self._sets = tuple(sets)
+
+        controls = {
+            "cSets": F.ChkGroupControl(
+                tuple(_set_field_name(position) for position in range(len(self._sets))),
+                value=self._default_selection(),
+            ),
+            "cOperation": F.RadGroupControl(
+                tuple(_operation_field_name(op) for op in COMBINE_OPERATIONS)
+            ),
+        }
+
+        F.__init__(
+            self,
+            rf"""STARTITEM 0
+BUTTON YES* Combine
+BUTTON CANCEL Cancel
+Combine search results
+
+Hits are grouped by the function containing them; hits outside any
+function are grouped by their segment.
+
+{_set_block(self._sets)}
+{_operation_block()}
+""",
+            controls,
+        )
+
+    def _default_selection(self) -> int:
+        """Pre-check the two most recent sets, which is the usual pairing."""
+        return sum(1 << position for position in range(len(self._sets))[-2:])
+
+    def get_selected_sets(self) -> tuple[ResultSet, ...]:
+        """The recorded sets the user ticked, oldest first."""
+        checked = self.cSets.value
+        return tuple(
+            result
+            for position, result in enumerate(self._sets)
+            if checked & (1 << position)
+        )
+
+    def get_operation(self) -> CombineOp:
+        return COMBINE_OPERATIONS[self.cOperation.value]
 
 
 if __name__ == "__main__":

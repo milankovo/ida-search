@@ -16,6 +16,7 @@ import ask_form
 import parse
 import plugin
 from backend import BACKENDS, ResultView
+from combine import CombineOp, GroupKey, GroupKind, ResultRegistry
 from model import SearchBackend, SearchHit, SearchMeaning
 
 import fake_ida
@@ -590,9 +591,298 @@ class TestForm:
         assert values == sorted(values)
 
 
+class TestGroupResolution:
+    def test_a_hit_inside_a_function_belongs_to_that_function(self, ida):
+        ida.image = b"\x00" * 0x40
+        ida.add_function(FUNC_EA, name="sub_401000", size=0x20)
+        key = plugin._group_of(FUNC_EA + 8)
+        assert key == GroupKey(GroupKind.FUNCTION, FUNC_EA, "sub_401000")
+
+    def test_a_hit_outside_any_function_belongs_to_its_segment(self, ida):
+        ida.image = b"\x00" * 0x40
+        ida.segments = [(BASE, BASE + 0x40, ".rdata")]
+        key = plugin._group_of(BASE + 8)
+        assert key == GroupKey(GroupKind.SEGMENT, BASE, ".rdata")
+
+    def test_an_address_in_no_segment_has_no_group(self, ida):
+        ida.image = b"\x00" * 0x10
+        ida.segments = [(BASE, BASE + 0x10, ".text")]
+        assert plugin._group_of(BASE + 0x1000) is None
+
+    def test_an_unnamed_function_falls_back_to_its_address(self, ida):
+        ida.image = b"\x00" * 0x40
+        ida.add_function(FUNC_EA, size=0x20)
+        assert plugin._group_of(FUNC_EA).name == hex(FUNC_EA)
+
+
+class TestRecordingResults:
+    def test_a_quick_search_is_recorded(self, ida):
+        ida.image = b"\xde\xad\xbe\xef"
+        ida.answer = "de ad be ef,h"
+        registry = ResultRegistry()
+        plugin.binary_search_ah_t(plugin.search_parameters_t(), registry).activate(
+            context()
+        )
+        (saved,) = registry.sets
+        assert saved.query == "de ad be ef,h"
+        assert saved.backend_label == "Byte search"
+        assert [hit.ea for hit in saved.hits] == [BASE]
+
+    def test_a_fruitless_search_is_not_recorded(self, ida):
+        ida.image = b"\x00" * 8
+        ida.answer = "de ad be ef,h"
+        registry = ResultRegistry()
+        plugin.binary_search_ah_t(plugin.search_parameters_t(), registry).activate(
+            context()
+        )
+        assert len(registry) == 0
+
+    def test_an_advanced_search_records_one_set_per_backend(self, ida, monkeypatch):
+        ida.image = b"\x34\x12\x00\x00"
+        ida.add_function(FUNC_EA, pseudocode=[FakeLine("v1 = 0x1234;")])
+        mask = (1 << parse.backend_bit(BYTES_SPEC)) | (
+            1 << parse.backend_bit(PSEUDOCODE_SPEC)
+        )
+        monkeypatch.setattr(
+            ask_form,
+            "binary_search_form",
+            lambda *a, **k: _StubForm("0x1234,u32", mask),
+        )
+        registry = ResultRegistry()
+        plugin.advanced_search_ah_t(plugin.search_parameters_t(), registry).activate(
+            context()
+        )
+        assert [saved.backend_label for saved in registry.sets] == [
+            BYTES_SPEC.label,
+            PSEUDOCODE_SPEC.label,
+        ]
+
+
+class _StubCombineForm:
+    """Stands in for the modal combine form."""
+
+    def __init__(self, sets, op=CombineOp.ALL, *, ok=1, selection=None):
+        self.sets = tuple(sets)
+        self.op = op
+        self.ok = ok
+        self.selection = self.sets if selection is None else tuple(selection)
+        self.freed = False
+
+    def Compile(self):
+        return self, ()
+
+    def Execute(self):
+        return self.ok
+
+    def Free(self):
+        self.freed = True
+
+    def get_selected_sets(self):
+        return self.selection
+
+    def get_operation(self):
+        return self.op
+
+
+class TestCombineHandler:
+    def prepared(self, ida, monkeypatch, op=CombineOp.ALL, **kwargs):
+        """Two searches over a database with two functions and some data.
+
+        ``alpha`` holds both constants, ``beta`` only the second, and the
+        first also turns up in ``.rdata`` outside any function.
+        """
+        ida.image = b"\x00" * 0x3000
+        ida.segments = [
+            (BASE, BASE + 0x2000, ".text"),
+            (BASE + 0x2000, BASE + 0x3000, ".rdata"),
+        ]
+        ida.add_function(BASE, name="alpha", size=0x1000)
+        ida.add_function(BASE + 0x1000, name="beta", size=0x1000)
+
+        registry = ResultRegistry()
+        registry.add("A", "Byte search", [hit(ea=BASE + 0x10), hit(ea=BASE + 0x2010)])
+        registry.add("B", "Byte search", [hit(ea=BASE + 0x20), hit(ea=BASE + 0x1010)])
+
+        form = _StubCombineForm(registry.sets, op, **kwargs)
+        monkeypatch.setattr(ask_form, "combine_results_form", lambda *a, **k: form)
+        return plugin.combine_ah_t(registry), form
+
+    def test_fewer_than_two_searches_explains_itself(self, ida):
+        registry = ResultRegistry()
+        registry.add("A", "Byte search", [hit()])
+        assert plugin.combine_ah_t(registry).activate(context()) == 0
+        assert "at least two searches" in ida.info_messages[0]
+        assert ida.choosers == []
+
+    def test_cancelling_the_form_shows_nothing(self, ida, monkeypatch):
+        handler, form = self.prepared(ida, monkeypatch, ok=0)
+        assert handler.activate(context()) == 0
+        assert ida.choosers == []
+        assert form.freed
+
+    def test_the_intersection_lists_only_the_shared_function(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, CombineOp.ALL)
+        assert handler.activate(context()) == 1
+        (chooser,) = ida.choosers
+        assert [row[0] for row in chooser.items] == ["alpha"]
+
+    def test_the_union_lists_functions_and_the_data_segment(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, CombineOp.ANY)
+        handler.activate(context())
+        (chooser,) = ida.choosers
+        assert [row[0] for row in chooser.items] == ["alpha", "beta", "(.rdata)"]
+
+    def test_each_row_counts_the_hits_of_every_set(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, CombineOp.ALL)
+        handler.activate(context())
+        (chooser,) = ida.choosers
+        # Group, address, count for #1, count for #2, total, then the EA.
+        assert chooser.items[0][2:5] == ["1", "1", "2"]
+
+    def test_the_title_names_the_operation_and_the_sets(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, CombineOp.ALL)
+        handler.activate(context())
+        (chooser,) = ida.choosers
+        assert chooser.title == "In all sets: #1, #2"
+
+    def test_an_empty_combination_says_so(self, ida, monkeypatch):
+        # Both searches only ever hit alpha, so "first set only" keeps nothing.
+        ida.image = b"\x00" * 0x2000
+        ida.add_function(BASE, name="alpha", size=0x1000)
+        registry = ResultRegistry()
+        registry.add("A", "Byte search", [hit(ea=BASE + 0x10)])
+        registry.add("B", "Byte search", [hit(ea=BASE + 0x20)])
+        form = _StubCombineForm(registry.sets, CombineOp.FIRST_ONLY)
+        monkeypatch.setattr(ask_form, "combine_results_form", lambda *a, **k: form)
+
+        assert plugin.combine_ah_t(registry).activate(context()) == 0
+        assert ida.info_messages == ["No group matches: in the first set only"]
+
+    def test_selecting_nothing_says_so(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, selection=())
+        assert handler.activate(context()) == 0
+        assert ida.info_messages == ["No result sets were selected"]
+
+    def test_a_row_navigates_to_its_group(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, CombineOp.ALL)
+        handler.activate(context())
+        (chooser,) = ida.choosers
+        assert chooser.OnGetEA(0) == BASE
+
+    def test_opening_a_row_lists_that_group_s_hits(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, CombineOp.ALL)
+        handler.activate(context())
+        groups = ida.choosers[0]
+        groups.OnSelectLine(0)
+        drilldown = ida.choosers[-1]
+        assert drilldown.title == "Hits in alpha"
+        assert [row[1] for row in drilldown.items] == [
+            hex(BASE + 0x10),
+            hex(BASE + 0x20),
+        ]
+
+    def test_the_drilldown_names_the_search_each_hit_came_from(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, CombineOp.ALL)
+        handler.activate(context())
+        ida.choosers[0].OnSelectLine(0)
+        drilldown = ida.choosers[-1]
+        assert [row[0] for row in drilldown.items] == ["#1 A", "#2 B"]
+
+    def test_the_drilldown_navigates_to_the_hit(self, ida, monkeypatch):
+        handler, _ = self.prepared(ida, monkeypatch, CombineOp.ALL)
+        handler.activate(context())
+        ida.choosers[0].OnSelectLine(0)
+        assert ida.choosers[-1].OnGetEA(0) == BASE + 0x10
+
+
+class TestClearResultsHandler:
+    def test_clearing_forgets_every_set(self, ida):
+        registry = ResultRegistry()
+        registry.add("A", "Byte search", [hit()])
+        registry.add("B", "Byte search", [hit()])
+        assert plugin.clear_results_ah_t(registry).activate(context()) == 1
+        assert len(registry) == 0
+        assert ida.info_messages == ["Forgot 2 recorded search result set(s)"]
+
+
+class TestCombineForm:
+    def sets(self, count=2):
+        registry = ResultRegistry()
+        for number in range(count):
+            registry.add(f"query{number}", "Byte search", [hit()])
+        return tuple(registry.sets)
+
+    def test_every_set_gets_a_checkbox(self, ida):
+        form = ask_form.combine_results_form(self.sets(3))
+        assert len(form.cSets.names) == 3
+
+    def test_every_operation_gets_a_radio_button(self, ida):
+        form = ask_form.combine_results_form(self.sets())
+        assert len(form.cOperation.names) == len(ask_form.COMBINE_OPERATIONS)
+
+    def test_the_two_most_recent_sets_are_preselected(self, ida):
+        form = ask_form.combine_results_form(self.sets(3))
+        assert [result.query for result in form.get_selected_sets()] == [
+            "query1",
+            "query2",
+        ]
+
+    def test_the_selection_reads_back(self, ida):
+        form = ask_form.combine_results_form(self.sets(3))
+        form.cSets.value = 0b101
+        assert [result.query for result in form.get_selected_sets()] == [
+            "query0",
+            "query2",
+        ]
+
+    def test_the_operation_reads_back(self, ida):
+        form = ask_form.combine_results_form(self.sets())
+        form.cOperation.value = 1
+        assert form.get_operation() is CombineOp.ANY
+
+    def test_intersection_is_the_default_operation(self, ida):
+        assert ask_form.combine_results_form(self.sets()).get_operation() is (
+            CombineOp.ALL
+        )
+
+    def row_label(self, form, field: str) -> str:
+        """The label part of the template row carrying *field*."""
+        (row,) = [line for line in form.template.splitlines() if field in line]
+        return row.removeprefix("<##Result sets##").removesuffix(f":{{{field}}}>")
+
+    def test_a_query_full_of_template_characters_cannot_break_the_form(self, ida):
+        registry = ResultRegistry()
+        registry.add("{41; 42},h <x>:", "Byte search", [hit()])
+        registry.add("plain", "Byte search", [hit()])
+        form = ask_form.combine_results_form(tuple(registry.sets))
+        label = self.row_label(form, "optSet0")
+        assert "41; 42" in label
+        assert not set(label) & set("<>{}#:")
+
+    def test_a_very_long_query_is_shortened(self, ida):
+        registry = ResultRegistry()
+        registry.add("A" * 200, "Byte search", [hit()])
+        registry.add("plain", "Byte search", [hit()])
+        form = ask_form.combine_results_form(tuple(registry.sets))
+        label = self.row_label(form, "optSet0")
+        assert len(label) == ask_form.COMBINE_LABEL_LIMIT
+        assert label.endswith("...")
+
+
 class TestPluginRegistration:
     def test_the_manifest_version_is_exposed(self):
         assert plugin.PLUGIN_VERSION
+
+    def test_the_plugin_does_not_outlive_the_database(self):
+        # Recorded results are scoped by the plugin's lifetime rather than by
+        # a database token, which only holds while PLUGIN_FIX stays off.
+        assert not plugin.BinarySearchPlugin.flags & fake_ida.PLUGIN_FIX
+
+    def test_a_fresh_plugin_has_recorded_nothing(self, ida):
+        instance = plugin.BinarySearchPlugin()
+        instance.init()
+        assert len(instance.registry) == 0
+        instance.term()
 
     def test_init_registers_every_hotkey_action(self, ida):
         instance = plugin.BinarySearchPlugin()
@@ -603,7 +893,23 @@ class TestPluginRegistration:
             instance.search_next_action_name,
             instance.search_prev_action_name,
             instance.search_advanced_action_name,
+            instance.combine_action_name,
+            instance.clear_results_action_name,
         } <= registered
+        instance.term()
+
+    def test_the_searches_and_the_combine_share_one_registry(self, ida):
+        instance = plugin.BinarySearchPlugin()
+        instance.init()
+        handlers = [
+            fake_ida.REGISTERED_ACTIONS[name].handler
+            for name in (
+                instance.search_bytes_action_name,
+                instance.search_advanced_action_name,
+                instance.combine_action_name,
+            )
+        ]
+        assert {id(handler.registry) for handler in handlers} == {id(instance.registry)}
         instance.term()
 
     def test_term_unregisters_what_init_registered(self, ida):

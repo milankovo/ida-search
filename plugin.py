@@ -1,15 +1,22 @@
 """
 IDA plugin entry point for IDA Search.
 
-Registers four actions:
+Registers six actions:
 
     Alt-B           Quick byte search (ask_str dialog)
     Alt-Shift-B     Advanced search (form with backend checkboxes)
     Ctrl-B          Search next
     Ctrl-Shift-B    Search previous
+    Alt-Shift-C     Combine the results of earlier searches
+    (menu only)     Forget the recorded results
 
 The advanced search form lets the user select which backends to run:
 byte patterns, instruction operands, microcode, ctree, pseudocode text.
+
+Every search is recorded in a ``ResultRegistry`` so a later combine can group
+the hits of two or more searches by the function containing them.  The plugin
+returns ``PLUGIN_KEEP`` without ``PLUGIN_FIX``, so it -- and with it the
+recorded results -- is loaded and unloaded together with the database.
 
 Author: Milankovo, 2025
 License: MIT
@@ -26,6 +33,14 @@ import idaapi
 
 import parse
 import ask_form
+from combine import (
+    CombinedGroup,
+    GroupKey,
+    GroupKind,
+    ResultRegistry,
+    ResultSet,
+    combine,
+)
 from model import SearchHit
 
 SELECTION_THRESHOLD = 64
@@ -111,6 +126,28 @@ def _func_name(ea: int) -> str:
     return idaapi.get_func_name(ea) or idaapi.get_name(ea) or ""
 
 
+def _group_of(ea: int) -> GroupKey | None:
+    """The function containing *ea*, or the segment when no function does."""
+    import ida_segment
+
+    func = idaapi.get_func(ea)
+    if func is not None:
+        return GroupKey(
+            GroupKind.FUNCTION,
+            func.start_ea,
+            _func_name(func.start_ea) or hex(func.start_ea),
+        )
+
+    seg = ida_segment.getseg(ea)
+    if seg is not None:
+        return GroupKey(
+            GroupKind.SEGMENT,
+            seg.start_ea,
+            ida_segment.get_segm_name(seg) or hex(seg.start_ea),
+        )
+    return None
+
+
 def _hex_bytes(ea: int, size: int) -> str:
     return (idaapi.get_bytes(ea, size) or b"").hex(" ")
 
@@ -164,12 +201,17 @@ def _disasm_match(hit: SearchHit, *, force_code: bool) -> str:
 
 @dataclass(frozen=True)
 class Column:
-    """One chooser column: its header, its width, and how to fill it."""
+    """One chooser column: its header, its width, and how to fill it.
+
+    A row is usually a ``SearchHit``, but the combined view rows carry the
+    result set a hit came from as well, so the callable takes whatever the
+    chooser was handed.
+    """
 
     title: str
     width: int
     flags: int
-    value: typing.Callable[[SearchHit], str]
+    value: typing.Callable[[typing.Any], str]
 
 
 def _address_columns(*, force_code: bool) -> tuple[Column, ...]:
@@ -238,17 +280,25 @@ def columns_for(view: parse.ResultView) -> tuple[Column, ...]:
             return _pseudocode_columns()
 
 
+def _hit_ea(hit: SearchHit) -> int:
+    return hit.ea
+
+
 class hit_chooser(idaapi.Choose):
     """Tabular view of search hits, laid out by a column description.
 
     Based on ida/python/examples/ui/tabular_views/custom/func_chooser.py.
+
+    ``ea_of`` says where a row navigates to, so rows that wrap a hit rather
+    than being one can still be shown here.
     """
 
     def __init__(
         self,
         title: str,
         columns: tuple[Column, ...],
-        hits: list[SearchHit] | None = None,
+        hits: list | None = None,
+        ea_of: typing.Callable[[typing.Any], int] = _hit_ea,
     ):
         idaapi.Choose.__init__(
             self,
@@ -257,12 +307,13 @@ class hit_chooser(idaapi.Choose):
         )
         self.columns = columns
         self.hits = hits or []
+        self.ea_of = ea_of
         self.items: list[list] = []
         self.icon = idaapi.get_icon_id_by_name("resources/menu/OpenFunctions.svg")
 
     def OnInit(self):
         self.items = [
-            [column.value(hit) for column in self.columns] + [hit.ea]
+            [column.value(hit) for column in self.columns] + [self.ea_of(hit)]
             for hit in self.hits
         ]
         return True
@@ -289,6 +340,138 @@ def show_hits(
     modal: bool = False,
 ) -> None:
     hit_chooser(title, columns_for(view), hits).Show(modal=modal)
+
+
+# ---------------------------------------------------------------------------
+# Combined results
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TaggedHit:
+    """One hit of a combined group, and the search that found it."""
+
+    hit: SearchHit
+    result_set: ResultSet
+
+
+def _tagged_hit_columns() -> tuple[Column, ...]:
+    return (
+        Column(
+            "Set",
+            20,
+            idaapi.Choose.CHCOL_PLAIN,
+            lambda row: f"#{row.result_set.index} {row.result_set.query}",
+        ),
+        Column("Address", 10, idaapi.Choose.CHCOL_EA, lambda row: hex(row.hit.ea)),
+        Column(
+            "Match",
+            35,
+            idaapi.Choose.CHCOL_PLAIN,
+            lambda row: row.hit.display_meanings(),
+        ),
+        Column(
+            "Bytes",
+            15,
+            idaapi.Choose.CHCOL_HEX,
+            lambda row: _hex_bytes(row.hit.ea, row.hit.length or 1),
+        ),
+        Column(
+            "Item",
+            30,
+            idaapi.Choose.CHCOL_PLAIN,
+            lambda row: _disasm_match(row.hit, force_code=False),
+        ),
+    )
+
+
+def _group_columns(sets: typing.Sequence[ResultSet]) -> tuple[Column, ...]:
+    """Group name and address, then one hit count per combined set."""
+    counts = tuple(
+        Column(
+            f"#{result.index}",
+            8,
+            idaapi.Choose.CHCOL_DEC,
+            lambda group, position=position: str(group.counts[position]),
+        )
+        for position, result in enumerate(sets)
+    )
+    return (
+        Column(
+            "Group",
+            30,
+            idaapi.Choose.CHCOL_FNAME,
+            lambda group: group.key.display,
+        ),
+        Column("Address", 10, idaapi.Choose.CHCOL_EA, lambda group: hex(group.key.ea)),
+        *counts,
+        Column("Total", 8, idaapi.Choose.CHCOL_DEC, lambda group: str(group.total)),
+    )
+
+
+class group_chooser(idaapi.Choose):
+    """One row per function (or segment) that survived the combination.
+
+    Opening a row shows that group's hits, labelled with the search each one
+    came from.
+    """
+
+    def __init__(
+        self,
+        title: str,
+        sets: typing.Sequence[ResultSet],
+        groups: list[CombinedGroup] | None = None,
+    ):
+        self.columns = _group_columns(sets)
+        idaapi.Choose.__init__(
+            self,
+            title,
+            [[column.title, column.width | column.flags] for column in self.columns],
+        )
+        self.sets = tuple(sets)
+        self.groups = groups or []
+        self.items: list[list] = []
+        self.icon = idaapi.get_icon_id_by_name("resources/menu/OpenFunctions.svg")
+
+    def OnInit(self):
+        self.items = [
+            [column.value(group) for column in self.columns] + [group.key.ea]
+            for group in self.groups
+        ]
+        return True
+
+    def OnGetSize(self):
+        return len(self.items)
+
+    def OnGetLine(self, n):
+        return self.items[n]
+
+    def OnGetEA(self, n):
+        return self.items[n][-1]
+
+    def OnSelectLine(self, n):
+        group = self.groups[n]
+        rows = [
+            TaggedHit(hit, result)
+            for result, hits in zip(self.sets, group.hits_by_set)
+            for hit in hits
+        ]
+        hit_chooser(
+            f"Hits in {group.key.display}",
+            _tagged_hit_columns(),
+            rows,
+            ea_of=lambda row: row.hit.ea,
+        ).Show()
+        return (idaapi.Choose.NOTHING_CHANGED,)
+
+
+def show_groups(
+    title: str,
+    sets: typing.Sequence[ResultSet],
+    groups: list[CombinedGroup],
+    modal: bool = False,
+) -> None:
+    group_chooser(title, sets, groups).Show(modal=modal)
 
 
 def val_to_pattern(val: int):
@@ -338,10 +521,15 @@ def build_default_query(ctx: idaapi.action_ctx_base_t, last_query: str = "") -> 
 
 
 class binary_search_ah_t(idaapi.action_handler_t):
-    def __init__(self, search_parameters: search_parameters_t):
+    def __init__(
+        self,
+        search_parameters: search_parameters_t,
+        registry: ResultRegistry | None = None,
+    ):
         super().__init__()
         self.last_query = ""
         self.search_parameters = search_parameters
+        self.registry = registry if registry is not None else ResultRegistry()
 
     def activate(self, ctx: idaapi.action_ctx_base_t):
         start, end = idaapi.inf_get_min_ea(), idaapi.inf_get_max_ea()
@@ -384,6 +572,7 @@ class binary_search_ah_t(idaapi.action_handler_t):
             idaapi.info("Pattern not found")
             return 0
 
+        self.registry.add(q, "Byte search", hits)
         show_hits("Search results", parse.ResultView.ADDRESS, hits)
         return 1
 
@@ -394,7 +583,11 @@ class binary_search_ah_t(idaapi.action_handler_t):
 class advanced_search_ah_t(idaapi.action_handler_t):
     """Open the unified search form with backend checkboxes."""
 
-    def __init__(self, search_parameters: search_parameters_t):
+    def __init__(
+        self,
+        search_parameters: search_parameters_t,
+        registry: ResultRegistry | None = None,
+    ):
         super().__init__()
         self.last_query = ""
         self.last_backends_mask = 1
@@ -402,6 +595,7 @@ class advanced_search_ah_t(idaapi.action_handler_t):
         self.last_reqmat = ask_form.default_reqmat()
         self.last_cmat = ask_form.default_cmat()
         self.search_parameters = search_parameters
+        self.registry = registry if registry is not None else ResultRegistry()
 
     def activate(self, ctx: idaapi.action_ctx_base_t):
         form = ask_form.binary_search_form(
@@ -459,6 +653,7 @@ class advanced_search_ah_t(idaapi.action_handler_t):
             if not run.hits:
                 continue
             found_anything = True
+            self.registry.add(pattern_str, run.spec.label, run.hits)
             show_hits(run.title, run.spec.result_view, run.hits)
 
         if not found_anything:
@@ -471,6 +666,66 @@ class advanced_search_ah_t(idaapi.action_handler_t):
         """Let Ctrl-B / Ctrl-Shift-B continue the byte search just run."""
         self.search_parameters.set_patterns(list(patterns))
         self.search_parameters.set_range(scope.start_ea, scope.end_ea)
+
+    def update(self, ctx: idaapi.action_ctx_base_t):
+        return idaapi.AST_ENABLE_ALWAYS
+
+
+class combine_ah_t(idaapi.action_handler_t):
+    """Group the hits of two or more recorded searches by function."""
+
+    def __init__(self, registry: ResultRegistry):
+        super().__init__()
+        self.registry = registry
+
+    def activate(self, ctx: idaapi.action_ctx_base_t):
+        sets = tuple(self.registry.sets)
+        if len(sets) < 2:
+            idaapi.info(
+                "Combining needs at least two searches.\n"
+                "Run a couple of searches first; each one is recorded."
+            )
+            return 0
+
+        form = ask_form.combine_results_form(sets)
+        form, args = form.Compile()
+        ok = form.Execute()
+        if ok != 1:
+            form.Free()
+            return 0
+
+        selected = form.get_selected_sets()
+        op = form.get_operation()
+        form.Free()
+
+        if not selected:
+            idaapi.info("No result sets were selected")
+            return 0
+
+        groups = combine(selected, op, _group_of)
+        if not groups:
+            idaapi.info(f"No group matches: {op.label.lower()}")
+            return 0
+
+        numbers = ", ".join(f"#{result.index}" for result in selected)
+        show_groups(f"{op.label}: {numbers}", selected, groups)
+        return 1
+
+    def update(self, ctx: idaapi.action_ctx_base_t):
+        return idaapi.AST_ENABLE_ALWAYS
+
+
+class clear_results_ah_t(idaapi.action_handler_t):
+    """Forget every recorded search."""
+
+    def __init__(self, registry: ResultRegistry):
+        super().__init__()
+        self.registry = registry
+
+    def activate(self, ctx: idaapi.action_ctx_base_t):
+        forgotten = self.registry.clear()
+        idaapi.info(f"Forgot {forgotten} recorded search result set(s)")
+        return 1
 
     def update(self, ctx: idaapi.action_ctx_base_t):
         return idaapi.AST_ENABLE_ALWAYS
@@ -509,16 +764,18 @@ class binary_search_next_ah_t(idaapi.action_handler_t):
 class BinarySearchPlugin(idaapi.plugin_t):
     """IDA plugin class for IDA Search.
 
-    Registers four actions on ``init()``:
+    Registers six actions on ``init()``:
 
         - ``ids:quick`` (Alt-B) -- quick byte search via ``ask_str``.
         - ``ids:advanced`` (Alt-Shift-B) -- advanced search form
           with backend checkboxes.
         - ``ids:next`` (Ctrl-B) -- find next match.
         - ``ids:prev`` (Ctrl-Shift-B) -- find previous match.
+        - ``ids:combine`` (Alt-Shift-C) -- combine recorded results.
+        - ``ids:clear`` -- forget recorded results.
     """
 
-    flags = idaapi.PLUGIN_FIX | idaapi.PLUGIN_HIDE
+    flags = idaapi.PLUGIN_HIDE
     comment = "010 Editor-style type-aware binary search with multiple backends"
     help = "Type-aware search: Alt-B for quick byte search, Alt-Shift-B for advanced multi-backend search"
     wanted_name = PLUGIN_DISPLAY_NAME
@@ -526,8 +783,11 @@ class BinarySearchPlugin(idaapi.plugin_t):
     search_next_action_name = f"{ACTION_NAMESPACE}:next"
     search_prev_action_name = f"{ACTION_NAMESPACE}:prev"
     search_advanced_action_name = f"{ACTION_NAMESPACE}:advanced"
+    combine_action_name = f"{ACTION_NAMESPACE}:combine"
+    clear_results_action_name = f"{ACTION_NAMESPACE}:clear"
     wanted_hotkey = ""
     search_parameters_t = None
+    registry = None
 
     def init(self):
         addon = idaapi.addon_info_t()
@@ -539,11 +799,12 @@ class BinarySearchPlugin(idaapi.plugin_t):
         idaapi.register_addon(addon)
 
         self.search_parameters_t = search_parameters_t()
+        self.registry = ResultRegistry()
 
         search_bytes_action = idaapi.action_desc_t(
             self.search_bytes_action_name,
             "search bytes",
-            binary_search_ah_t(self.search_parameters_t),
+            binary_search_ah_t(self.search_parameters_t, self.registry),
             "Alt-B",
         )
         idaapi.register_action(search_bytes_action)
@@ -567,12 +828,33 @@ class BinarySearchPlugin(idaapi.plugin_t):
         advanced_action = idaapi.action_desc_t(
             self.search_advanced_action_name,
             "advanced search",
-            advanced_search_ah_t(self.search_parameters_t),
+            advanced_search_ah_t(self.search_parameters_t, self.registry),
             "Alt-Shift-B",
         )
         idaapi.register_action(advanced_action)
         idaapi.attach_action_to_menu(
             "Search/", self.search_advanced_action_name, idaapi.SETMENU_APP
+        )
+
+        combine_action = idaapi.action_desc_t(
+            self.combine_action_name,
+            "combine search results",
+            combine_ah_t(self.registry),
+            "Alt-Shift-C",
+        )
+        idaapi.register_action(combine_action)
+        idaapi.attach_action_to_menu(
+            "Search/", self.combine_action_name, idaapi.SETMENU_APP
+        )
+
+        clear_results_action = idaapi.action_desc_t(
+            self.clear_results_action_name,
+            "forget search results",
+            clear_results_ah_t(self.registry),
+        )
+        idaapi.register_action(clear_results_action)
+        idaapi.attach_action_to_menu(
+            "Search/", self.clear_results_action_name, idaapi.SETMENU_APP
         )
 
         return idaapi.PLUGIN_KEEP
@@ -582,6 +864,8 @@ class BinarySearchPlugin(idaapi.plugin_t):
         idaapi.unregister_action(self.search_next_action_name)
         idaapi.unregister_action(self.search_prev_action_name)
         idaapi.unregister_action(self.search_advanced_action_name)
+        idaapi.unregister_action(self.combine_action_name)
+        idaapi.unregister_action(self.clear_results_action_name)
 
     def run(self, arg):
         pass

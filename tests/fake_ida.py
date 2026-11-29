@@ -211,10 +211,16 @@ class FakeLine:
 
 @dataclass
 class FakeFunction:
-    """What Hex-Rays would report for one function."""
+    """What Hex-Rays would report for one function.
+
+    ``size`` is only needed by tests that look a function up by an address
+    inside it; it defaults to 0, which keeps ``get_func`` an exact-address
+    lookup for the Hex-Rays tests that pass entry points.
+    """
 
     ea: int
     name: str = ""
+    size: int = 0
     mops: list[FakeMop] = field(default_factory=list)
     exprs: list[FakeExpr] = field(default_factory=list)
     insns: list[FakeCInsn] = field(default_factory=list)
@@ -222,6 +228,17 @@ class FakeFunction:
     microcode_fails: bool = False
     decompile_fails: bool = False
     reached_maturities: tuple[int, ...] = (CMAT_BUILT, CMAT_FINAL)
+
+    @property
+    def start_ea(self) -> int:
+        return self.ea
+
+    @property
+    def end_ea(self) -> int:
+        return self.ea + self.size
+
+    def contains(self, ea: int) -> bool:
+        return self.ea <= ea < self.end_ea
 
 
 @dataclass
@@ -242,7 +259,8 @@ class Database:
     item_sizes: dict[int, int] = field(default_factory=dict)
     functions: list[FakeFunction] = field(default_factory=list)
     names: dict[int, str] = field(default_factory=dict)
-    segments: list[tuple[int, int]] | None = None
+    # Either ``(start, end)`` or ``(start, end, name)``.
+    segments: list[tuple] | None = None
 
     # Recorded interactions, for tests that assert on the UI.
     wait_boxes: list[str] = field(default_factory=list)
@@ -294,7 +312,11 @@ class Database:
         self.item_sizes[ea] = length
 
     def function(self, ea: int) -> FakeFunction | None:
-        return next((f for f in self.functions if f.ea == ea), None)
+        """The function starting at, or containing, *ea*."""
+        exact = next((f for f in self.functions if f.ea == ea), None)
+        if exact is not None:
+            return exact
+        return next((f for f in self.functions if f.contains(ea)), None)
 
     def poll_cancelled(self) -> bool:
         self.polls += 1
@@ -518,14 +540,15 @@ def _heads(start_ea, end_ea):
 
 
 class _Segment:
-    def __init__(self, start_ea, end_ea):
+    def __init__(self, start_ea, end_ea, name=".text"):
         self.start_ea = start_ea
         self.end_ea = end_ea
+        self.name = name
 
 
 def _segments() -> list[_Segment]:
     ranges = CURRENT.segments or [(CURRENT.min_ea, CURRENT.max_ea)]
-    return [_Segment(start, end) for start, end in ranges]
+    return [_Segment(*entry) for entry in ranges]
 
 
 def _get_first_seg():
@@ -535,6 +558,14 @@ def _get_first_seg():
 
 def _get_next_seg(start_ea):
     return next((s for s in _segments() if s.start_ea > start_ea), None)
+
+
+def _getseg(ea):
+    return next((s for s in _segments() if s.start_ea <= ea < s.end_ea), None)
+
+
+def _get_segm_name(seg):
+    return seg.name if seg is not None else ""
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +705,7 @@ class Choose:
     CHCOL_FNAME = 0x200
     CHCOL_HEX = 0x300
     CHCOL_DEC = 0x400
+    NOTHING_CHANGED = 1
     ALL_CHANGED = 3
 
     def __init__(self, title, columns, flags=0):
@@ -809,9 +841,10 @@ class plugin_t:
 
 ACF_HAS_SELECTION = 0x01
 AST_ENABLE_ALWAYS = 1
-PLUGIN_FIX = 0x01
-PLUGIN_HIDE = 0x02
-PLUGIN_KEEP = 0x04
+# The real values, so a test can reason about the plugin's lifecycle flags.
+PLUGIN_HIDE = 0x10
+PLUGIN_FIX = 0x80
+PLUGIN_KEEP = 2
 SETMENU_APP = 0x01
 HIST_SRCH = 0
 
@@ -877,5 +910,10 @@ def install() -> None:
     )
     sys.modules["ida_segment"] = _make_module(
         "ida_segment",
-        {"get_first_seg": _get_first_seg, "get_next_seg": _get_next_seg},
+        {
+            "get_first_seg": _get_first_seg,
+            "get_next_seg": _get_next_seg,
+            "getseg": _getseg,
+            "get_segm_name": _get_segm_name,
+        },
     )
